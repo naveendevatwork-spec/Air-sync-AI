@@ -1,0 +1,34 @@
+groups:
+  - name: airsync_operational_alerts
+    rules:
+      - alert: HighApiLatencyP95
+        expr: histogram_quantile(0.95, sum(rate(airsync_http_request_duration_seconds_bucket[2m])) by (le)) > 1.5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Air sync AI API p95 latency above 1.5s"
+
+      - alert: HighApiErrorRate
+        expr: sum(rate(airsync_http_errors_total[2m])) / clamp_min(sum(rate(airsync_http_requests_total[2m])), 1) > 0.05
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Air sync AI API error rate exceeds 5%"
+
+      - alert: LegacySoapHighLatency
+        expr: histogram_quantile(0.95, sum(rate(airsync_legacy_soap_duration_seconds_bucket[2m])) by (le)) > 3.0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Legacy SOAP reservation adapter latency exceeded 3s"
+
+      - alert: KafkaEventProcessingFailure
+        expr: increase(airsync_kafka_events_total{stage="failed"}[5m]) > 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kafka background worker failed to process event"

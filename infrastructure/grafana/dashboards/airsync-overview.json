@@ -1,0 +1,31 @@
+{
+  "title": "Air sync AI — Operations Observability",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Total HTTP Requests",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "sum(airsync_http_requests_total)" }]
+    },
+    {
+      "type": "stat",
+      "title": "Rebookings Succeeded",
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "sum(airsync_rebooking_total{outcome=\"success\"})" }]
+    },
+    {
+      "type": "stat",
+      "title": "Kafka Events Consumed",
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "sum(airsync_kafka_events_total{stage=\"consumed\"})" }]
+    },
+    {
+      "type": "stat",
+      "title": "Agent Tool Calls",
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "sum(airsync_agent_tool_calls_total)" }]
+    }
+  ]
+}
