@@ -79,7 +79,7 @@ export const PassengerDashboard: React.FC<Props> = ({
         <h2 style={{ margin: '0 0 6px' }}>Welcome, {user.full_name}</h2>
         <p style={{ color: 'var(--slate-500)', marginTop: 0 }}>
           No active PNR booking is linked to your account yet. Select a flight below to create a
-          test booking (persisted in Supabase PostgreSQL with checked baggage in MongoDB Atlas).
+          reservation with checked baggage tracking.
         </p>
 
         <form onSubmit={handleBook} className="grid grid-2" style={{ marginTop: '16px' }}>
@@ -126,7 +126,7 @@ export const PassengerDashboard: React.FC<Props> = ({
               onChange={(e) => setCheckInBag(e.target.checked)}
             />
             <label htmlFor="checkInBag" style={{ fontSize: '14px' }}>
-              Check in baggage (creates initial MongoDB Atlas scan events)
+              Check in baggage (creates live baggage scan tracking)
             </label>
           </div>
 

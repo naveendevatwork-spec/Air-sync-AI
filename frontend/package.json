@@ -4,9 +4,15 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --port 5173",
-    "build": "tsc -b && vite build",
-    "preview": "vite preview --port 5173"
+    "dev": "vite --mode passenger --port 5173",
+    "dev:passenger": "vite --mode passenger --port 5173",
+    "dev:staff": "vite --mode staff --port 5174",
+    "build": "tsc -b && vite build --mode passenger --outDir dist/passenger && vite build --mode staff --outDir dist/staff",
+    "build:passenger": "tsc -b && vite build --mode passenger --outDir dist/passenger",
+    "build:staff": "tsc -b && vite build --mode staff --outDir dist/staff",
+    "preview": "vite preview --outDir dist/passenger --port 5173",
+    "preview:passenger": "vite preview --outDir dist/passenger --port 5173",
+    "preview:staff": "vite preview --outDir dist/staff --port 5174"
   },
   "dependencies": {
     "lucide-react": "^0.469.0",

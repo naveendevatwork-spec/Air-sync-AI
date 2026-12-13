@@ -206,7 +206,7 @@ export const SearchFlightsPage: React.FC<{
                 onChange={(e) => setCheckInBag(e.target.checked)}
               />
               <label htmlFor="searchCheckBag" style={{ fontSize: '14px' }}>
-                Add Checked Baggage (MongoDB Atlas Tag)
+                Add Checked Baggage Tag
               </label>
             </div>
             <div style={{ display: 'flex', alignItems: 'flex-end', gap: '8px', justifyContent: 'flex-end' }}>

@@ -327,7 +327,7 @@ export const OpsPoliciesPage: React.FC<{ refreshKey: number; onMutated: () => vo
           </div>
         ) : (
           <div style={{ fontSize: '14px', color: 'var(--slate-500)', marginTop: '12px' }}>
-            No active policy manual uploaded for {airlineName || 'this airline'} yet. Upload a PDF above to enable company-specific RAG answers.
+            No active policy manual uploaded for {airlineName || 'this airline'} yet. Upload a PDF above to enable company-specific AI policy answers.
           </div>
         )}
       </div>

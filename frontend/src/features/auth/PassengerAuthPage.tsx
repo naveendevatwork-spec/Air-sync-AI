@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowRight,
@@ -8,6 +8,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { api, saveAuth } from '../../services/api';
+import { getPortalUrl } from '../../portals/portalConfig';
 import type { UserSummary } from '../../types';
 import '../../styles/passenger.css';
 
@@ -40,9 +41,16 @@ export const PassengerAuthPage: React.FC<Props> = ({ onAuthenticated }) => {
               role: 'passenger',
               phone,
             });
+      if (res.user.role !== 'passenger') {
+        setError(
+          'This portal is for Passenger accounts only. Please sign in on the Airline Operations Staff Portal.'
+        );
+        setLoading(false);
+        return;
+      }
       saveAuth(res.access_token, res.user);
       onAuthenticated(res.user);
-      navigate(res.user.role === 'staff' ? '/ops' : '/passenger');
+      navigate('/passenger');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sign in. Please check your details.');
     } finally {
@@ -263,12 +271,12 @@ export const PassengerAuthPage: React.FC<Props> = ({ onAuthenticated }) => {
             }}
           >
             <span>Airline Operations Staff?</span>
-            <Link
-              to="/staff/login"
+            <a
+              href={getPortalUrl('staff')}
               style={{ color: 'var(--pax-royal-600)', fontWeight: 700, textDecoration: 'none' }}
             >
-              Staff Operations Portal →
-            </Link>
+              Open Staff Operations Portal →
+            </a>
           </div>
         </div>
       </div>

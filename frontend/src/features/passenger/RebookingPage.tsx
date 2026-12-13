@@ -19,8 +19,16 @@ export const RebookingPage: React.FC<Props> = ({ booking, onRebooked }) => {
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const navigate = useNavigate();
 
+  const isDisrupted =
+    booking?.active_flight.status === 'DELAYED' ||
+    booking?.active_flight.status === 'CANCELLED' ||
+    booking?.booking_status === 'DISRUPTED';
+
   useEffect(() => {
-    if (!booking) return;
+    if (!booking || !isDisrupted) {
+      setAlternatives([]);
+      return;
+    }
     setLoading(true);
     api
       .getAlternatives(booking.id)
@@ -41,10 +49,18 @@ export const RebookingPage: React.FC<Props> = ({ booking, onRebooked }) => {
         });
       })
       .finally(() => setLoading(false));
-  }, [booking?.id, booking?.active_flight.id]);
+  }, [booking?.id, booking?.active_flight.id, isDisrupted]);
 
   if (!booking) {
     return <div className="card">No active booking available to rebook.</div>;
+  }
+
+  if (!isDisrupted) {
+    return (
+      <div className="card" style={{ color: 'var(--slate-600)', fontSize: '14px' }}>
+        Recovery rebooking is only available when your flight is delayed or cancelled.
+      </div>
+    );
   }
 
   const handleConfirm = async (alt: AlternativeFlight) => {
@@ -60,7 +76,7 @@ export const RebookingPage: React.FC<Props> = ({ booking, onRebooked }) => {
       await onRebooked();
       setMessage({
         type: 'success',
-        text: `Rebooked onto ${alt.flight_number} (Seat ${res.booking.seat_number}). Legacy SOAP confirmation: ${res.legacy_sync.confirmation_code}`,
+        text: `Rebooked onto ${alt.flight_number} (Seat ${res.booking.seat_number}). Confirmation: ${res.legacy_sync.confirmation_code}`,
       });
     } catch (err) {
       setMessage({

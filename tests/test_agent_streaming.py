@@ -420,6 +420,16 @@ def test_intent_classification_selective_tools_and_followup_context(stream_clien
     assert r6["requires_confirmation"] is True
     assert r6["pending_action"]["action_type"] == "REBOOK_FLIGHT"
 
+    # Typo & hypothetical cancellation benefit query -> must classify as policy+assistance, NOT flight status
+    r_typo = stream_client.post(
+        "/api/v1/agent/chat",
+        headers=p_headers,
+        json={"booking_id": bid, "message": "what are the benifit i can get if my flight cancelled"},
+    ).json()
+    assert set(r_typo["intents"]) == {"AIRLINE_POLICY_QUERY", "VOUCHER_AND_ASSISTANCE_QUERY"}
+    assert r_typo["structured_response"]["display_mode"] == "policy"
+    assert r_typo["structured_response"]["alternative_flights"] == []
+
 
 def test_llm_provider_failure_failover_and_lexical_rag_fallback(stream_client: TestClient, monkeypatch):
     from app.agent.embeddings import EmbeddingProviderError, embedding_client
@@ -544,3 +554,384 @@ def test_llm_provider_failure_failover_and_lexical_rag_fallback(stream_client: T
     assert done["policy_verified"] is True
     assert "Air India Delay & Compensation Manual" in done["reply"]
     assert any(t["tool"] == "llm_generation" for t in done["tool_traces"])
+
+
+def test_single_openrouter_call_quota_circuit_breaker_and_caching(stream_client: TestClient, monkeypatch):
+    from app.agent.embeddings import embedding_client
+    from app.agent.llm_config import LLMConfig
+    from app.agent.providers import llm_provider_manager
+
+    llm_provider_manager.reset_quota_state()
+    embedding_client.reset_quota_state()
+
+    openrouter_cfg = LLMConfig(
+        provider="openrouter",
+        model="nvidia/nemotron-3.5-lightning:free",
+        api_key="sk-or-test-key-123456",
+        base_url="https://openrouter.ai/api/v1",
+        timeout_seconds=10.0,
+        max_retries=2,
+        temperature=0.2,
+        is_configured=True,
+    )
+    monkeypatch.setattr("app.agent.providers.load_llm_config", lambda: openrouter_cfg)
+    monkeypatch.setattr("app.agent.providers.load_secondary_google_config", lambda: None)
+
+    http_calls: list[dict] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, lines: list[str], headers: dict | None = None, text: str = ""):
+            self.status_code = status
+            self._lines = lines
+            self.headers = headers or {}
+            self._text = text
+
+        def read(self) -> bytes:
+            return self._text.encode("utf-8")
+
+        def iter_lines(self):
+            yield from self._lines
+
+    class _FakeStreamCtx:
+        def __init__(self, resp):
+            self._resp = resp
+
+        def __enter__(self):
+            return self._resp
+
+        def __exit__(self, *_a):
+            return False
+
+    class _FakeHttp:
+        def stream(self, method: str, url: str, headers: dict, json: dict):
+            http_calls.append({"method": method, "url": url, "headers": headers, "json": json})
+            if len(http_calls) == 1:
+                return _FakeStreamCtx(
+                    _FakeResp(
+                        200,
+                        [
+                            'data: {"choices":[{"delta":{"content":"Spring and autumn "}}]}',
+                            'data: {"choices":[{"delta":{"content":"are ideal for Japan."}}]}',
+                            "data: [DONE]",
+                        ],
+                    )
+                )
+            # Second HTTP call returns HTTP 429 with Retry-After -> must NOT retry and must open circuit
+            return _FakeStreamCtx(
+                _FakeResp(
+                    429,
+                    [],
+                    headers={"Retry-After": "120"},
+                    text="Rate limit exceeded: free-models-per-day",
+                )
+            )
+
+    monkeypatch.setattr(llm_provider_manager, "_http_client", lambda *_a: _FakeHttp())
+    monkeypatch.setattr(llm_provider_manager, "build_chat_model", lambda *_a, **_kw: (object(), openrouter_cfg))
+
+    p_headers = _register_and_login(
+        stream_client, email="pax_quota@example.com", role="passenger"
+    )
+
+    # 1. Single OpenRouter call with X-OpenRouter-Cache: true
+    r1 = stream_client.post(
+        "/api/v1/agent/chat/stream",
+        headers=p_headers,
+        json={"message": "What is the best time to visit Japan?"},
+    )
+    assert r1.status_code == 200
+    ev1 = _parse_sse_events(r1.text)
+    d1 = next(d for name, d in ev1 if name == "assistant_message_completed")["response"]
+    assert d1["mode"] == "llm"
+    assert "Spring and autumn are ideal for Japan." in d1["reply"]
+    assert len(http_calls) == 1
+    assert http_calls[0]["headers"].get("X-OpenRouter-Cache") == "true"
+
+    # 2. Repeated identical query hits backend response cache -> 0 new OpenRouter HTTP requests
+    r2 = stream_client.post(
+        "/api/v1/agent/chat/stream",
+        headers=p_headers,
+        json={"message": "What is the best time to visit Japan?"},
+    )
+    assert r2.status_code == 200
+    ev2 = _parse_sse_events(r2.text)
+    d2 = next(d for name, d in ev2 if name == "assistant_message_completed")["response"]
+    assert d2["mode"] == "llm"
+    assert len(http_calls) == 1
+
+    # 3. Distinct prompt hits OpenRouter HTTP 429 -> ZERO retries on 429 + circuit breaker opens immediately
+    r3 = stream_client.post(
+        "/api/v1/agent/chat/stream",
+        headers=p_headers,
+        json={"message": "How should I pack for a long flight?"},
+    )
+    assert r3.status_code == 200
+    ev3 = _parse_sse_events(r3.text)
+    d3 = next(d for name, d in ev3 if name == "assistant_message_completed")["response"]
+    assert d3["mode"] == "demo_fallback"
+    assert len(http_calls) == 2  # Exactly 1 attempt, zero 429 retries!
+    assert llm_provider_manager.get_quota_metrics()["openrouter_circuit_open"] is True
+
+    # 4. Subsequent prompt during cooldown skips OpenRouter completely (0 wasted HTTP calls)
+    r4 = stream_client.post(
+        "/api/v1/agent/chat/stream",
+        headers=p_headers,
+        json={"message": "What are travel tips for jet lag?"},
+    )
+    assert r4.status_code == 200
+    assert len(http_calls) == 2  # Circuit breaker prevented wasted OpenRouter call!
+
+    llm_provider_manager.reset_quota_state()
+
+
+def test_context_driven_single_llm_10_queries(stream_client: TestClient, monkeypatch):
+    """Verify all 10 Section 9 scenarios execute with <=1 LLM call, right tools, and evidence boundaries."""
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from app.agent.embeddings import embedding_client
+    from app.agent.providers import LLMConfig, llm_provider_manager
+    from app.models.entities import Airline, AirlinePolicyChunk, AirlinePolicyDocument, Flight
+
+    p_headers = _register_and_login(
+        stream_client, email="pax_10q@example.com", role="passenger"
+    )
+    me_id = stream_client.get("/api/v1/auth/me", headers=p_headers).json()["id"]
+
+    # Seed AI509 (ON_TIME), AI204 (DELAYED +180m) + alternative AI909 + Air India & IndiGo policies
+    with db_manager.SessionLocal() as db:
+        ai = db.query(Airline).filter(Airline.code == "AI").first()
+        ig = db.query(Airline).filter(Airline.code == "6E").first()
+        assert ai is not None and ig is not None
+
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        f509 = db.query(Flight).filter(Flight.flight_number == "AI509").first()
+        if f509 is None:
+            f509 = Flight(
+                airline_id=ai.id,
+                airline_code="AI",
+                airline_name=ai.name,
+                flight_number="AI509",
+                origin_code="TRV",
+                destination_code="DEL",
+                scheduled_departure=now + timedelta(hours=3),
+                estimated_departure=now + timedelta(hours=3),
+                scheduled_arrival=now + timedelta(hours=6),
+                estimated_arrival=now + timedelta(hours=6),
+                status="ON_TIME",
+                delay_minutes=0,
+                gate="B2",
+                terminal="T1",
+                available_seats=12,
+                total_seats=180,
+                aircraft_type="A320",
+            )
+            db.add(f509)
+        else:
+            f509.status = "ON_TIME"
+            f509.delay_minutes = 0
+
+        f204 = db.query(Flight).filter(Flight.flight_number == "AI204").first()
+        if f204 is not None:
+            f204.status = "DELAYED"
+            f204.delay_minutes = 180
+            f204.estimated_departure = f204.scheduled_departure + timedelta(hours=3)
+            f204.estimated_arrival = f204.scheduled_arrival + timedelta(hours=3)
+
+        for airline, doc_name, cat, heading, text in [
+            (
+                ai,
+                "Air India Disruption Manual",
+                "CANCELLATION",
+                "Cancellation Compensation & Refund",
+                "If Air India cancels a flight within 24 hours of departure, passengers receive a full refund or free rebooking, plus meal refreshments and hotel stay where overnight transfer applies.",
+            ),
+            (
+                ai,
+                "Air India Baggage Policy",
+                "BAGGAGE",
+                "Missing or Delayed Baggage PIR",
+                "If your checked baggage has not arrived, report to the Baggage Service Counter before leaving the arrivals hall to file a Property Irregularity Report (PIR) and claim interim expense assistance.",
+            ),
+            (
+                ig,
+                "IndiGo Passenger Manual",
+                "CANCELLATION",
+                "IndiGo Cancellation & Delay Benefits",
+                "IndiGo provides full refund or alternate IndiGo flight on cancellation and complimentary refreshments after 2+ hour delay.",
+            ),
+        ]:
+            doc = AirlinePolicyDocument(
+                airline_id=airline.id,
+                airline_code=airline.code,
+                scope="AIRLINE",
+                document_name=doc_name,
+                storage_path=f"local://{airline.code}/{cat}.pdf",
+                file_sha256=f"sha-{airline.code}-{cat}",
+                uploaded_by_user_id=me_id,
+                version=1,
+                policy_category=cat,
+                lifecycle_status="ACTIVE",
+                is_active=True,
+                processing_status="COMPLETED",
+                chunk_count=1,
+            )
+            db.add(doc)
+            db.flush()
+            db.add(
+                AirlinePolicyChunk(
+                    airline_id=airline.id,
+                    airline_code=airline.code,
+                    scope="AIRLINE",
+                    document_id=doc.id,
+                    source_document_name=doc_name,
+                    policy_version=1,
+                    chunk_index=0,
+                    page_number=1,
+                    page_range="1",
+                    section_heading=heading,
+                    policy_category=cat,
+                    chunk_text=text,
+                    embedding=[0.1] * 1024,
+                    embedding_model="nvidia/nemotron-3.5-embed-1b:free",
+                    is_active=True,
+                )
+            )
+        db.commit()
+
+    # Create booking on AI509 (ON_TIME) for tests 1-9
+    b509 = stream_client.post(
+        "/api/v1/bookings",
+        headers=p_headers,
+        json={"flight_ref": "AI509", "check_in_baggage": True},
+    )
+    assert b509.status_code in (200, 201), b509.text
+    bid509 = b509.json()["id"]
+
+    llm_calls: list[dict[str, object]] = []
+    spy_cfg = LLMConfig(
+        provider="openrouter",
+        model="nvidia/nemotron-3.5-lightning:free",
+        api_key="test-key",
+        base_url="https://openrouter.ai/api/v1",
+        timeout_seconds=10.0,
+        max_retries=0,
+        temperature=0.2,
+        is_configured=True,
+    )
+
+    def _spy_invoke(*, system_prompt: str, user_prompt: str, **_kw):
+        # Parse Context: {...} JSON passed into build_compact_prompt
+        ctx = {}
+        marker = "Grounded context (compact JSON):\n"
+        if marker in user_prompt:
+            ctx_part = user_prompt.split(marker, 1)[1].split("\n\nAnswer the passenger's actual question", 1)[0]
+            ctx = json.loads(ctx_part)
+        llm_calls.append({"system": system_prompt, "user_prompt": user_prompt, "ctx": ctx})
+        return f"Grounded reply ({ctx.get('evidence_boundaries', {}).get('query_mode', 'LIVE')})", spy_cfg
+
+    llm_provider_manager.reset_quota_state()
+    embedding_client.reset_quota_state()
+    monkeypatch.setattr(embedding_client, "embed_texts", lambda texts, **_kw: [[0.1] * 1024 for _ in texts])
+    monkeypatch.setattr(llm_provider_manager, "build_chat_model", lambda *_a, **_kw: (object(), spy_cfg))
+    monkeypatch.setattr(llm_provider_manager, "invoke_chat", _spy_invoke)
+
+    def _ask(msg: str, bid: str | None = bid509, tid: str | None = None):
+        before = len(llm_calls)
+        payload = {"message": msg}
+        if bid:
+            payload["booking_id"] = bid
+        if tid:
+            payload["thread_id"] = tid
+        resp = stream_client.post("/api/v1/agent/chat", headers=p_headers, json=payload)
+        assert resp.status_code == 200
+        delta = len(llm_calls) - before
+        assert delta <= 1, f"Expected <=1 LLM call for '{msg}', got {delta}"
+        return resp.json(), llm_calls[-1]["ctx"] if delta == 1 else None
+
+    # 1. Cancellation benefits
+    r1, ctx1 = _ask("What are the benefits I can get if my flight is cancelled?")
+    assert {"AIRLINE_POLICY_QUERY", "VOUCHER_AND_ASSISTANCE_QUERY"}.issubset(set(r1["intents"]))
+    assert r1["policy_verified"] is True
+    assert ctx1["evidence_boundaries"]["query_mode"] == "HYPOTHETICAL_POLICY_CHECK"
+    assert "search_alternative_flights" not in {t["tool"] for t in r1["tool_traces"]}
+
+    # 2. Typo phrasing ("benifit")
+    r2, _ = _ask("what are the benifit i can get if my flight cancelled")
+    assert set(r2["intents"]) == {"AIRLINE_POLICY_QUERY", "VOUCHER_AND_ASSISTANCE_QUERY"}
+    assert r2["policy_verified"] is True
+
+    # 3. ON_TIME flight + hypothetical cancellation ("What if it gets cancelled?")
+    r3, ctx3 = _ask("My flight AI509 is on time. What if it gets cancelled?")
+    assert "AIRLINE_POLICY_QUERY" in r3["intents"]
+    assert r3["policy_verified"] is True
+    assert ctx3["evidence_boundaries"]["query_mode"] == "HYPOTHETICAL_POLICY_CHECK"
+    assert "ON_TIME" in ctx3["evidence_boundaries"]["authoritative_live_flight"]
+    assert "search_alternative_flights" not in {t["tool"] for t in r3["tool_traces"]}
+
+    # 4. Specific flight status even when booking_id is omitted
+    r4, ctx4 = _ask("What is the current status of AI509?", bid=None)
+    assert r4["intent"] == "FLIGHT_STATUS_QUERY"
+    assert ctx4["current_flight"]["flight_number"] == "AI509"
+    assert "search_airline_policies" not in {t["tool"] for t in r4["tool_traces"]}
+
+    # 5. Delayed flight + hotel eligibility (checks policy & eligibility, no wasteful alternatives search)
+    r5, _ = _ask("My flight is delayed. Can I get a hotel?")
+    assert {"AIRLINE_POLICY_QUERY", "VOUCHER_AND_ASSISTANCE_QUERY"}.issubset(set(r5["intents"]))
+    assert "search_alternative_flights" not in {t["tool"] for t in r5["tool_traces"]}
+
+    # 6. Multi-airline policy comparison
+    r6, ctx6 = _ask("Compare IndiGo and Air India cancellation policies.")
+    assert r6["intent"] == "AIRLINE_POLICY_QUERY"
+    assert r6["knowledge_scope"] == "CROSS_AIRLINE_COMPARISON"
+    assert {"AI", "6E"}.issubset({c["airline_code"] for c in ctx6["policy_chunks"]})
+    assert "search_alternative_flights" not in {t["tool"] for t in r6["tool_traces"]}
+
+    # 7. Delayed journey recovery search (on AI204)
+    b204_resp = stream_client.post(
+        "/api/v1/bookings",
+        headers=p_headers,
+        json={"flight_ref": "AI204", "check_in_baggage": True},
+    )
+    assert b204_resp.status_code in (200, 201), b204_resp.text
+    bid204 = b204_resp.json()["id"]
+    r7, _ = _ask("Find the earliest alternative flight for my delayed journey.", bid=bid204)
+    assert "ALTERNATIVE_FLIGHT_SEARCH" in r7["intents"]
+    assert r7["structured_response"]["display_mode"] == "recovery"
+    assert len(r7["structured_response"]["alternative_flights"]) >= 1
+
+    # 8. Missing baggage ("My baggage has not arrived. What should I do?") -> baggage + policy in parallel!
+    r8, _ = _ask("My baggage has not arrived. What should I do?", bid=bid204)
+    assert set(r8["intents"]) == {"BAGGAGE_STATUS_QUERY", "AIRLINE_POLICY_QUERY"}
+    t8 = {t["tool"] for t in r8["tool_traces"]}
+    assert "get_baggage_status" in t8
+    assert "search_airline_policies" in t8
+    assert "search_alternative_flights" not in t8
+    assert r8["policy_verified"] is True
+
+    # 9. Conditional refund query
+    r9, ctx9 = _ask("Can I get a refund if the airline cancels my flight?")
+    assert "AIRLINE_POLICY_QUERY" in r9["intents"]
+    assert ctx9["evidence_boundaries"]["query_mode"] == "HYPOTHETICAL_POLICY_CHECK"
+
+    # 10. Combined 3-part multi-intent query + conversation history carry-over check
+    r10, _ = _ask(
+        "Is my flight AI204 delayed, what benefits do I get if it is cancelled, and what is my earliest rebooking option?",
+        bid=bid204,
+        tid=r7["thread_id"],
+    )
+    assert r10["intent"] == "MULTI_INTENT_QUERY"
+    assert {"REBOOKING_REQUEST", "ALTERNATIVE_FLIGHT_SEARCH", "AIRLINE_POLICY_QUERY"}.issubset(
+        set(r10["intents"])
+    )
+    # Second follow-up checks conversation_history passed to LLM context
+    _, ctx_followup = _ask("Thank you, which seat is open?", bid=bid204, tid=r10["thread_id"])
+    if ctx_followup is not None:
+        assert len(ctx_followup.get("conversation_history", [])) >= 2
+
+    # Verify telemetry endpoint reports rag & token metrics
+    st = stream_client.get("/api/v1/agent/status").json()
+    assert "rag" in st and st["rag"]["retrievals"] >= 1
+    assert st["quota"]["approx_input_tokens"] > 0
+    assert st["quota"]["approx_output_tokens"] > 0
+    llm_provider_manager.reset_quota_state()

@@ -109,8 +109,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticated }) => {
             </h1>
             <p style={{ fontSize: '14px', lineHeight: 1.65, opacity: 0.85 }}>
               Built for real-time disruption recovery across Passenger Self-Service, Airline
-              Operations Control, LangGraph Agentic AI, OAG Live Schedules, Supabase PostgreSQL,
-              MongoDB Atlas Baggage Events, and Legacy SOAP Reservation Sync.
+              Operations Control, AI Travel Assistance, Live Flight Schedules, Real-Time Baggage
+              Tracking, and Instant Rebooking.
             </p>
           </div>
 
@@ -130,7 +130,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticated }) => {
             </div>
             <div style={{ opacity: 0.85 }}>
               Switch to the <strong>Register</strong> tab to create a new <strong>Passenger</strong>{' '}
-              or <strong>Airline Operations Staff</strong> account stored in Supabase PostgreSQL.
+              or <strong>Airline Operations Staff</strong> account.
               Instant login enabled (no email verification required).
             </div>
             <div style={{ marginTop: '10px' }}>

@@ -174,11 +174,14 @@ export const MyTripsPage: React.FC<Props> = ({ bookings, loading, onUpdated }) =
                     </div>
                   </div>
 
-                  <div style={{ fontSize: '12px', color: 'var(--pax-muted)', marginTop: '10px' }}>
-                    Seat <strong>{b.seat_number}</strong> ({b.cabin_class}) • Check-in:{' '}
-                    <strong>{b.checkin_status}</strong> • Baggage:{' '}
-                    <span className="mono">{b.baggage_tag}</span> •{' '}
-                    {formatDateTime(f.scheduled_departure)}
+                  <div style={{ fontSize: '12px', color: 'var(--pax-muted)', marginTop: '10px', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                    <span>
+                      Seat <strong>{b.seat_number}</strong> ({b.cabin_class}) • Check-in:{' '}
+                      <strong>{b.checkin_status}</strong> • Bag{' '}
+                      <span className="mono">{b.baggage_tag}</span>:
+                    </span>
+                    <StatusBadge status={b.baggage_status || 'NOT_RECEIVED'} />
+                    <span>• {formatDateTime(f.scheduled_departure)}</span>
                   </div>
 
                   {disrupted && (

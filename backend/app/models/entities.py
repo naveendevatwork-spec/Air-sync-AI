@@ -140,6 +140,7 @@ class Flight(Base):
     base_fare: Mapped[float] = mapped_column(Float, default=145.0, nullable=False)
     total_seats: Mapped[int] = mapped_column(Integer, default=12, nullable=False)
     available_seats: Mapped[int] = mapped_column(Integer, default=12, nullable=False)
+    data_source: Mapped[str] = mapped_column(String(32), default="SYNTHETIC_DB", nullable=False)
 
     airline: Mapped[Airline] = relationship(foreign_keys=[airline_id])
     origin: Mapped[Airport] = relationship(foreign_keys=[origin_code])
@@ -201,6 +202,8 @@ class PNRBooking(Base):
     baggage_tag: Mapped[str] = mapped_column(String(24), unique=True, nullable=False)
     legacy_record_locator: Mapped[str] = mapped_column(String(24), nullable=False)
     fare_paid: Mapped[float] = mapped_column(Float, default=165.0)
+    booked_flight_source: Mapped[str] = mapped_column(String(32), default="STAFF_CREATED", nullable=False)
+    booked_fare_source: Mapped[str] = mapped_column(String(32), default="SIMULATED_FARE", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow

@@ -18,6 +18,7 @@ from app.core.security import get_current_user
 from app.integrations.kafka_bus import event_bus
 from app.models.entities import User
 from app.schemas.schemas import AgentChatRequest, AgentChatResponse, AgentConfirmRequest
+from app.services.rag_service import get_rag_stats
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -32,6 +33,7 @@ def get_agent_status():
     return {
         **llm_provider_manager.check_status(),
         "embeddings": embedding_client.check_status(),
+        "rag": get_rag_stats(),
     }
 
 

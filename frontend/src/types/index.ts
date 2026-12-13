@@ -72,14 +72,20 @@ export interface Flight {
   boarding_status?: 'NOT_STARTED' | 'BOARDING' | 'FINAL_CALL' | 'GATE_CLOSED' | 'DEPARTED' | 'LANDED';
   delay_minutes: number;
   disruption_reason?: string | null;
-  terminal: string;
-  gate: string;
-  aircraft_type: string;
+  terminal?: string | null;
+  gate?: string | null;
+  aircraft_type?: string | null;
   stops: number;
   base_fare: number;
   total_seats: number;
   available_seats: number;
+  duration_minutes?: number | null;
+  booked_passengers?: number;
   data_source?: string;
+  source_type?: 'OAG_LIVE' | 'STAFF_CREATED' | string;
+  source_label?: string;
+  fare_source?: 'LIVE_FARE' | 'SIMULATED_FARE' | string;
+  fare_source_label?: string;
   is_live_external?: boolean;
 }
 
@@ -96,6 +102,14 @@ export interface AlternativeFlight extends Flight {
 }
 
 export interface SearchFlightsResponse {
+  flights: Flight[];
+  total_count: number;
+  oag_count: number;
+  staff_count: number;
+  page?: number;
+  page_size?: number;
+  oag_status?: 'ok' | 'unavailable' | 'disabled' | 'skipped' | string;
+  oag_error?: string | null;
   bookable_flights: Flight[];
   oag_external_schedules: Flight[];
   inventory_notice: string;
@@ -225,8 +239,12 @@ export interface BookingDetail {
   boarding_status: string;
   recovery_status: string;
   baggage_tag: string;
+  baggage_status?: string;
+  baggage_location?: string;
   legacy_record_locator: string;
   fare_paid: number;
+  booked_flight_source?: string;
+  booked_fare_source?: string;
   active_flight: Flight;
   connecting_flight?: Flight | null;
   boarding_pass?: BoardingPass | null;
@@ -246,6 +264,8 @@ export interface BaggageScanEvent {
   flight_number: string;
   stage: string;
   location: string;
+  airport_code?: string | null;
+  terminal?: string | null;
   scanner_id: string;
   notes: string;
   timestamp: string;
@@ -510,7 +530,12 @@ export interface StaffAffectedPassenger {
   loyalty_tier: string;
   origin_code: string;
   destination_code: string;
+  original_flight?: string;
   original_or_active_flight: string;
+  alternative_flight?: string | null;
+  selected_recovery_option?: string | null;
+  rebooking_status?: string;
+  recovery_stage_label?: string;
   flight_status: string;
   delay_minutes: number;
   booking_status: string;

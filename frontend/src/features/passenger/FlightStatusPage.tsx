@@ -47,7 +47,7 @@ export const FlightStatusPage: React.FC<{ refreshKey: number }> = ({ refreshKey 
           <div>
             <h2 style={{ margin: 0, fontSize: '20px' }}>Live Flight Status Board</h2>
             <div style={{ fontSize: '13px', color: 'var(--slate-500)' }}>
-              Redis-cached schedule snapshots synchronized with Operations Control
+              Live schedule snapshots synchronized with Operations Control
             </div>
           </div>
         </div>

@@ -2,9 +2,10 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeftRight,
+  Calendar,
   CheckCircle2,
-  Globe,
   Luggage,
   Plane,
   Search,
@@ -14,7 +15,26 @@ import { api } from '../../services/api';
 import { StatusBadge } from '../../components/StatusBadge';
 import { AirportSearchInput } from './components/AirportSearchInput';
 import { formatDuration, formatTime } from '../../utils/format';
-import type { Airline, Airport, BookingDetail, Flight, SeatItem, UserSummary } from '../../types';
+import type { Airport, BookingDetail, Flight, SeatItem, UserSummary } from '../../types';
+
+const SUPPORTED_AIRLINES = [
+  { code: '6E', name: 'IndiGo' },
+  { code: 'AI', name: 'Air India' },
+  { code: 'QP', name: 'Akasa Air' },
+  { code: 'SG', name: 'SpiceJet' },
+];
+
+function getLocalToday(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function formatShortDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+}
 
 interface Props {
   user: UserSummary;
@@ -25,16 +45,17 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 
+  const today = getLocalToday();
   const [airports, setAirports] = useState<Airport[]>([]);
-  const [airlines, setAirlines] = useState<Airline[]>([]);
   const [origin, setOrigin] = useState(searchParams.get('origin') || 'TRV');
   const [destination, setDestination] = useState(searchParams.get('destination') || 'DEL');
-  const [date, setDate] = useState(searchParams.get('date') || '');
+  const [date, setDate] = useState(searchParams.get('date') || today);
   const [airlineCode, setAirlineCode] = useState('');
   const [passengers, setPassengers] = useState(Number(searchParams.get('passengers') || 1));
 
-  const [bookable, setBookable] = useState<Flight[]>([]);
-  const [oagSchedules, setOagSchedules] = useState<Flight[]>([]);
+  const [flights, setFlights] = useState<Flight[]>([]);
+  const [summary, setSummary] = useState({ total: 0, oag: 0, staff: 0 });
+  const [oagWarning, setOagWarning] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -50,20 +71,44 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
   const [submitting, setSubmitting] = useState(false);
   const [confirmedBooking, setConfirmedBooking] = useState<BookingDetail | null>(null);
 
-  const runSearch = async () => {
+  const runSearch = async (overrides?: {
+    origin?: string;
+    destination?: string;
+    date?: string;
+    airline_code?: string;
+    passengers?: number;
+  }) => {
     setLoading(true);
     setError(null);
+    setOagWarning(null);
+    const qOrig = (overrides?.origin ?? origin).trim().toUpperCase();
+    const qDest = (overrides?.destination ?? destination).trim().toUpperCase();
+    const qDate = overrides?.date ?? date;
+    const qAirline = overrides?.airline_code ?? airlineCode;
+    const qPax = overrides?.passengers ?? passengers;
+
     try {
       const res = await api.searchFlights({
-        origin: origin || undefined,
-        destination: destination || undefined,
-        date: date || undefined,
-        airline_code: airlineCode || undefined,
-        include_oag: Boolean(origin && destination),
+        origin: qOrig || undefined,
+        destination: qDest || undefined,
+        date: qDate || undefined,
+        airline_code: qAirline || undefined,
+        passengers: qPax,
+        include_oag: Boolean(qOrig && qDest),
       });
-      setBookable(res.bookable_flights);
-      setOagSchedules(res.oag_external_schedules);
+      const list = res.flights ?? res.bookable_flights ?? [];
+      setFlights(list);
+      setSummary({
+        total: res.total_count ?? list.length,
+        oag: res.oag_count ?? list.filter((f) => f.source_type === 'OAG_LIVE' || f.is_live_external).length,
+        staff: res.staff_count ?? list.filter((f) => f.source_type !== 'OAG_LIVE' && !f.is_live_external).length,
+      });
+      if (res.oag_status === 'unavailable' && res.oag_error) {
+        setOagWarning(res.oag_error);
+      }
     } catch (err) {
+      setFlights([]);
+      setSummary({ total: 0, oag: 0, staff: 0 });
       setError(err instanceof Error ? err.message : 'Unable to search flights.');
     } finally {
       setLoading(false);
@@ -72,7 +117,6 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
 
   useEffect(() => {
     api.getAirports().then(setAirports).catch(() => {});
-    api.getAirlines().then(setAirlines).catch(() => {});
     void runSearch();
   }, []);
 
@@ -82,7 +126,7 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
     setError(null);
     setLoadingSeats(true);
     try {
-      const list = await api.getFlightSeats(f.flight_number);
+      const list = await api.getFlightSeats(f.id.startsWith('oag:') ? f.id : f.flight_number);
       setSeats(list);
       const firstOpen = list.find((s) => s.is_available);
       setSelectedSeat(firstOpen?.seat_number || '');
@@ -105,7 +149,7 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
         }).catch(() => {});
       }
       const created = await api.createBooking({
-        flight_ref: selectedFlight.flight_number,
+        flight_ref: selectedFlight.id.startsWith('oag:') ? selectedFlight.id : selectedFlight.flight_number,
         seat_number: selectedSeat || undefined,
         check_in_baggage: checkInBag,
       });
@@ -120,6 +164,11 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
   };
 
   if (step === 'confirmed' && confirmedBooking) {
+    const bookedFlightSrcLabel =
+      confirmedBooking.booked_flight_source === 'OAG_LIVE' ||
+      confirmedBooking.active_flight.source_type === 'OAG_LIVE'
+        ? 'OAG Live Schedule'
+        : 'Airline Schedule';
     return (
       <div className="pax-card" style={{ maxWidth: '720px', margin: '0 auto', textAlign: 'center', padding: '32px 24px' }}>
         <div
@@ -142,15 +191,22 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
         <h2 style={{ margin: '4px 0 8px', fontSize: '24px', fontWeight: 800 }}>
           You&apos;re booked on {confirmedBooking.airline_name} {confirmedBooking.active_flight.flight_number}!
         </h2>
-        <p style={{ color: 'var(--pax-muted)', fontSize: '14px', margin: '0 auto 20px', maxWidth: '480px' }}>
-          Booking reference <strong className="mono">{confirmedBooking.pnr}</strong> has been persisted
-          to Supabase PostgreSQL (Seat <strong>{confirmedBooking.seat_number}</strong> • Baggage Tag{' '}
+        <p style={{ color: 'var(--pax-muted)', fontSize: '14px', margin: '0 auto 16px', maxWidth: '520px' }}>
+          Booking reference <strong className="mono">{confirmedBooking.pnr}</strong> has been saved
+          (Seat <strong>{confirmedBooking.seat_number}</strong> • Baggage Tag{' '}
           <span className="mono">{confirmedBooking.baggage_tag}</span>).
         </p>
 
+        <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '16px' }}>
+          <span className="badge badge-sky">Flight Source: {bookedFlightSrcLabel}</span>
+          <span className="badge badge-slate">
+            Fare Source: {confirmedBooking.booked_fare_source === 'LIVE_FARE' ? 'Live Fare' : 'Simulated Fare'}
+          </span>
+        </div>
+
         <div className="alert-banner alert-sky" style={{ textAlign: 'left', marginBottom: '20px' }}>
           <span>
-            <strong>Simulation Notice:</strong> This is a simulated hackathon booking stored in our backend database. No live airline payment or real ticket issuance occurred.
+            <strong>Simulation Notice:</strong> This is a simulated reservation stored in our backend database. No live airline payment or commercial ticket issuance occurred.
           </span>
         </div>
 
@@ -159,7 +215,7 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
             className="btn pax-btn-royal"
             onClick={() => navigate(`/passenger/trips/${confirmedBooking.id}`)}
           >
-            View Trip & Boarding Pass
+            View in My Trips &amp; Boarding Pass
           </button>
           <button
             className="btn btn-outline"
@@ -167,6 +223,7 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
               setConfirmedBooking(null);
               setSelectedFlight(null);
               setStep('results');
+              void runSearch();
             }}
           >
             Book Another Flight
@@ -178,13 +235,13 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-      {/* Search Bar */}
+      {/* Unified Flight Search Bar */}
       <div className="pax-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '14px' }}>
           <div>
-            <h1 style={{ margin: 0, fontSize: '21px', fontWeight: 800 }}>Search & Book Flights</h1>
+            <h1 style={{ margin: 0, fontSize: '21px', fontWeight: 800 }}>Search &amp; Book Flights</h1>
             <div style={{ fontSize: '13px', color: 'var(--pax-muted)' }}>
-              Real multi-airline schedules & transactional simulated seat booking
+              Search live OAG schedules &amp; airline flights across IndiGo, Air India, Akasa Air &amp; SpiceJet
             </div>
           </div>
           {step !== 'results' && (
@@ -206,65 +263,87 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
               e.preventDefault();
               void runSearch();
             }}
-            className="grid grid-4"
-            style={{ gap: '12px', alignItems: 'end' }}
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '10px',
+              alignItems: 'flex-end',
+            }}
           >
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'end', gridColumn: 'span 2' }}>
-              <div style={{ flex: 1 }}>
-                <AirportSearchInput label="Origin" value={origin} airports={airports} onChange={setOrigin} />
-              </div>
-              <button
-                type="button"
-                className="btn btn-outline"
-                style={{ minHeight: '44px', padding: '0 10px' }}
-                onClick={() => {
-                  setOrigin(destination);
-                  setDestination(origin);
-                }}
-                aria-label="Swap airports"
-              >
-                <ArrowLeftRight size={15} />
-              </button>
-              <div style={{ flex: 1 }}>
-                <AirportSearchInput label="Destination" value={destination} airports={airports} onChange={setDestination} />
-              </div>
+            <div style={{ flex: '1.3 1 135px', minWidth: '130px' }}>
+              <AirportSearchInput label="Origin" value={origin} airports={airports} onChange={setOrigin} />
             </div>
 
-            <div>
+            <button
+              type="button"
+              className="btn btn-outline"
+              style={{ height: '44px', width: '38px', padding: 0, flexShrink: 0 }}
+              onClick={() => {
+                setOrigin(destination);
+                setDestination(origin);
+              }}
+              aria-label="Swap airports"
+              title="Swap Origin & Destination"
+            >
+              <ArrowLeftRight size={15} />
+            </button>
+
+            <div style={{ flex: '1.3 1 135px', minWidth: '130px' }}>
+              <AirportSearchInput label="Destination" value={destination} airports={airports} onChange={setDestination} />
+            </div>
+
+            <div style={{ flex: '1 1 125px', minWidth: '122px' }}>
+              <label className="label">Departure Date</label>
+              <input
+                className="input"
+                type="date"
+                min={today}
+                style={{ height: '44px' }}
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                required
+              />
+            </div>
+
+            <div style={{ flex: '1 1 125px', minWidth: '122px' }}>
               <label className="label">Airline</label>
               <select
                 className="select"
-                style={{ minHeight: '44px' }}
+                style={{ height: '44px' }}
                 value={airlineCode}
                 onChange={(e) => setAirlineCode(e.target.value)}
               >
                 <option value="">All Airlines</option>
-                {airlines.map((a) => (
-                  <option key={a.id} value={a.code}>
+                {SUPPORTED_AIRLINES.map((a) => (
+                  <option key={a.code} value={a.code}>
                     {a.name} ({a.code})
                   </option>
                 ))}
               </select>
             </div>
 
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'end' }}>
-              <div style={{ flex: 1 }}>
-                <label className="label">Passengers</label>
-                <select
-                  className="select"
-                  style={{ minHeight: '44px' }}
-                  value={passengers}
-                  onChange={(e) => setPassengers(Number(e.target.value))}
-                >
-                  {[1, 2, 3, 4, 5, 6].map((n) => (
-                    <option key={n} value={n}>{n} Pax</option>
-                  ))}
-                </select>
-              </div>
-              <button className="btn pax-btn-royal" type="submit" disabled={loading}>
-                <Search size={15} /> Find
-              </button>
+            <div style={{ flex: '0.9 1 120px', minWidth: '115px' }}>
+              <label className="label">Passengers</label>
+              <select
+                className="select"
+                style={{ height: '44px' }}
+                value={passengers}
+                onChange={(e) => setPassengers(Number(e.target.value))}
+              >
+                {[1, 2, 3, 4, 5, 6].map((n) => (
+                  <option key={n} value={n}>{n} {n === 1 ? 'Passenger' : 'Passengers'}</option>
+                ))}
+              </select>
             </div>
+
+            <button
+              className="btn pax-btn-royal"
+              type="submit"
+              disabled={loading}
+              style={{ height: '44px', padding: '0 16px', flexShrink: 0, whiteSpace: 'nowrap' }}
+            >
+              <Search size={15} /> {loading ? 'Searching...' : 'Find Flights'}
+            </button>
           </form>
         )}
 
@@ -276,46 +355,95 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
         )}
       </div>
 
-      {/* Step 1: Flight Results */}
+      {/* Step 1: Unified Flight Results */}
       {step === 'results' && (
         <>
+          {oagWarning && (
+            <div className="alert-banner alert-amber" style={{ marginBottom: 0 }}>
+              <AlertTriangle size={17} style={{ flexShrink: 0 }} />
+              <span>{oagWarning} Showing available staff-created schedules for your search.</span>
+            </div>
+          )}
+
+          {!loading && !error && (
+            <div
+              className="pax-card"
+              style={{
+                padding: '12px 18px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '8px',
+                fontSize: '13px',
+                fontWeight: 600,
+                color: 'var(--pax-navy-900)',
+              }}
+            >
+              <span>
+                <strong>{summary.total}</strong> {summary.total === 1 ? 'flight' : 'flights'} available
+                {summary.oag > 0 && (
+                  <>
+                    {' '}• <span style={{ color: 'var(--pax-royal-600)' }}>{summary.oag} live OAG schedules</span>
+                  </>
+                )}
+              </span>
+              <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--pax-muted)' }}>
+                {origin && destination ? `${origin.toUpperCase()} → ${destination.toUpperCase()}` : 'All Routes'} •{' '}
+                {date ? formatShortDate(date) : 'All Dates'} • {passengers} Pax
+              </span>
+            </div>
+          )}
+
           {loading ? (
             <div style={{ display: 'grid', gap: '12px' }}>
-              <div className="pax-skeleton" style={{ height: '108px' }} />
-              <div className="pax-skeleton" style={{ height: '108px' }} />
-              <div className="pax-skeleton" style={{ height: '108px' }} />
+              <div className="pax-skeleton" style={{ height: '116px' }} />
+              <div className="pax-skeleton" style={{ height: '116px' }} />
+              <div className="pax-skeleton" style={{ height: '116px' }} />
             </div>
-          ) : bookable.length === 0 ? (
+          ) : flights.length === 0 ? (
             <div className="pax-card" style={{ textAlign: 'center', padding: '32px' }}>
-              <h3 style={{ margin: '0 0 6px' }}>No direct flights found for this filter</h3>
+              <h3 style={{ margin: '0 0 6px' }}>No matching flights found</h3>
               <p style={{ color: 'var(--pax-muted)', fontSize: '13px', marginBottom: '14px' }}>
-                Try clearing the airline filter or checking another city pair such as TRV → DEL, BOM → DEL, BLR → DEL, or DEL → DXB.
+                No flights from IndiGo, Air India, Akasa Air, or SpiceJet matched{' '}
+                <strong>{origin || 'ANY'} → {destination || 'ANY'}</strong> on{' '}
+                <strong>{date || 'selected date'}</strong> for {passengers} passenger(s).
               </p>
               <button
                 className="btn btn-outline"
                 onClick={() => {
-                  setOrigin('');
-                  setDestination('');
                   setAirlineCode('');
-                  setDate('');
+                  void runSearch({ airline_code: '' });
                 }}
               >
-                Show All Available Flights
+                Reset Airline Filter
               </button>
             </div>
           ) : (
             <div style={{ display: 'grid', gap: '12px' }}>
-              {bookable.map((f) => {
-                const durMin = Math.max(
-                  30,
-                  Math.round(
-                    (new Date(f.estimated_arrival).getTime() -
-                      new Date(f.estimated_departure).getTime()) /
-                      60000
-                  )
-                );
+              {flights.map((f) => {
+                const durMin =
+                  f.duration_minutes ??
+                  Math.max(
+                    30,
+                    Math.round(
+                      (new Date(f.estimated_arrival).getTime() -
+                        new Date(f.estimated_departure).getTime()) /
+                        60000
+                    )
+                  );
                 const estTotal = Math.round(f.base_fare * passengers);
-                const disabled = f.status === 'CANCELLED' || f.available_seats <= 0;
+                const isOag = f.source_type === 'OAG_LIVE' || f.is_live_external;
+                const sourceLabel = isOag ? 'OAG Live Schedule' : 'Airline Schedule';
+                const fareLabel = f.fare_source_label || (f.fare_source === 'LIVE_FARE' ? 'Live Fare' : 'Simulated Fare');
+                const disabled = f.status === 'CANCELLED' || f.available_seats < passengers;
+                const terminalGateText = [
+                  f.terminal ? `Terminal ${f.terminal}` : null,
+                  f.gate ? `Gate ${f.gate}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' • ');
+
                 return (
                   <div
                     key={f.id}
@@ -328,16 +456,25 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
                       gap: '16px',
                     }}
                   >
-                    <div style={{ minWidth: '180px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <span className="badge badge-sky">{f.airline_name}</span>
+                    <div style={{ minWidth: '215px', maxWidth: '280px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                        <span className="badge badge-sky">
+                          {f.airline_name || f.airline_code} ({f.airline_code})
+                        </span>
+                        <span className={`badge ${isOag ? 'badge-green' : 'badge-amber'}`}>
+                          {sourceLabel}
+                        </span>
                         <StatusBadge status={f.status} />
                       </div>
-                      <div style={{ fontWeight: 800, fontSize: '16px', marginTop: '6px' }}>
+                      <div style={{ fontWeight: 800, fontSize: '17px', marginTop: '6px' }}>
                         {f.flight_number}
                       </div>
-                      <div style={{ fontSize: '12px', color: 'var(--pax-muted)' }}>
-                        {f.aircraft_type} • Terminal {f.terminal} Gate {f.gate}
+                      <div style={{ fontSize: '12px', color: 'var(--pax-muted)', display: 'flex', alignItems: 'center', gap: '5px', marginTop: '2px' }}>
+                        <Calendar size={12} /> {formatShortDate(f.scheduled_departure)}
+                      </div>
+                      <div style={{ fontSize: '12px', color: 'var(--pax-muted)', marginTop: '2px' }}>
+                        Aircraft: {f.aircraft_type || 'Not available'} •{' '}
+                        {terminalGateText || 'Terminal/Gate: Not available'}
                       </div>
                     </div>
 
@@ -358,12 +495,17 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
                       </div>
                     </div>
 
-                    <div style={{ textAlign: 'right', minWidth: '150px' }}>
+                    <div style={{ textAlign: 'right', minWidth: '165px' }}>
                       <div style={{ fontSize: '20px', fontWeight: 800, color: 'var(--pax-navy-900)' }}>
                         ${estTotal}
                       </div>
-                      <div style={{ fontSize: '11px', color: 'var(--pax-muted)', marginBottom: '8px' }}>
-                        {f.available_seats} seats left • Simulated fare
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px', margin: '4px 0 8px' }}>
+                        <span className={`badge ${f.fare_source === 'LIVE_FARE' ? 'badge-green' : 'badge-slate'}`} style={{ fontSize: '10px', padding: '2px 7px' }}>
+                          {fareLabel}
+                        </span>
+                        <span style={{ fontSize: '11px', color: 'var(--pax-muted)' }}>
+                          {f.available_seats} seats left
+                        </span>
                       </div>
                       <button
                         className="btn pax-btn-royal"
@@ -377,42 +519,6 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
                   </div>
                 );
               })}
-            </div>
-          )}
-
-          {oagSchedules.length > 0 && (
-            <div className="pax-card">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px', flexWrap: 'wrap' }}>
-                <Globe size={17} color="var(--pax-royal-600)" />
-                <strong style={{ fontSize: '15px' }}>
-                  Live External OAG Reference Schedules ({oagSchedules.length})
-                </strong>
-                <span className="badge badge-slate">Reference Only — Non-Bookable</span>
-              </div>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Flight</th>
-                      <th>Route</th>
-                      <th>Times</th>
-                      <th>Stops</th>
-                      <th>Feed</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {oagSchedules.map((o) => (
-                      <tr key={o.id}>
-                        <td><strong>{o.flight_number}</strong> ({o.airline_code})</td>
-                        <td>{o.origin_code} → {o.destination_code}</td>
-                        <td>{formatTime(o.scheduled_departure)} → {formatTime(o.scheduled_arrival)}</td>
-                        <td>{o.stops}</td>
-                        <td><span className="badge badge-sky">{o.data_source || 'OAG_LIVE'}</span></td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
             </div>
           )}
         </>
@@ -454,7 +560,7 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
                 onChange={(e) => setCheckInBag(e.target.checked)}
               />
               <label htmlFor="paxCheckBag" style={{ fontSize: '13px', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <Luggage size={15} color="var(--pax-royal-600)" /> Add 1 Checked Baggage Tag (tracked in MongoDB)
+                <Luggage size={15} color="var(--pax-royal-600)" /> Add 1 Checked Baggage Tag
               </label>
             </div>
           </div>
@@ -500,13 +606,13 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
       {step === 'review' && selectedFlight && (
         <div className="pax-card" style={{ maxWidth: '720px' }}>
           <h3 style={{ margin: '0 0 12px', fontSize: '19px', fontWeight: 800 }}>
-            3. Review Itinerary & Confirm Simulated Reservation
+            3. Review Itinerary &amp; Confirm Simulated Reservation
           </h3>
 
           <div className="alert-banner alert-amber">
             <ShieldCheck size={18} style={{ flexShrink: 0 }} />
             <span>
-              <strong>Simulated Reservation Notice:</strong> This hackathon reservation uses demo seat inventory. No payment is processed and no real commercial ticket is issued.
+              <strong>Simulated Reservation Notice:</strong> This reservation uses simulated inventory. No live payment is processed and no commercial airline ticket is issued.
             </span>
           </div>
 
@@ -524,19 +630,28 @@ export const BookFlightPage: React.FC<Props> = ({ user, onBookingConfirmed }) =>
             <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
               <div>
                 <div style={{ fontWeight: 800, fontSize: '16px' }}>
-                  {selectedFlight.airline_name} • {selectedFlight.flight_number}
+                  {selectedFlight.airline_name} ({selectedFlight.airline_code}) • {selectedFlight.flight_number}
                 </div>
                 <div style={{ fontSize: '13px', color: 'var(--pax-muted)' }}>
+                  {formatShortDate(selectedFlight.scheduled_departure)} •{' '}
                   {selectedFlight.origin_code} ({formatTime(selectedFlight.estimated_departure)}) →{' '}
                   {selectedFlight.destination_code} ({formatTime(selectedFlight.estimated_arrival)})
                 </div>
               </div>
-              <span className="badge badge-sky">Seat {selectedSeat}</span>
+              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                <span className="badge badge-sky">
+                  {(selectedFlight.source_type === 'OAG_LIVE' || selectedFlight.is_live_external)
+                    ? 'OAG Live Schedule'
+                    : 'Airline Schedule'}
+                </span>
+                <span className="badge badge-slate">Seat {selectedSeat}</span>
+              </div>
             </div>
             <div style={{ fontSize: '13px', borderTop: '1px solid var(--pax-border)', paddingTop: '10px' }}>
               Traveler: <strong>{travelerName}</strong> ({user.email}) • Baggage:{' '}
-              <strong>{checkInBag ? '1 Checked Bag Included' : 'Carry-On Only'}</strong> • Estimated
-              Demo Fare: <strong>${Math.round(selectedFlight.base_fare * passengers)}</strong>
+              <strong>{checkInBag ? '1 Checked Bag Included' : 'Carry-On Only'}</strong> •{' '}
+              {selectedFlight.fare_source_label || 'Simulated Fare'}:{' '}
+              <strong>${Math.round(selectedFlight.base_fare * passengers)}</strong>
             </div>
           </div>
 

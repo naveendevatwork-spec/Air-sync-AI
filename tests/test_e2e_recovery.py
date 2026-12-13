@@ -502,8 +502,11 @@ def test_oag_flight_info_connections_master_data_and_rotation(client: TestClient
                 return _FakeResp(401, {"message": "Unauthorized"})
             if url.endswith("/flight-instances") and sub_key == "secondary_fi_key_5678":
                 assert params["version"] == "v2"
-                assert params["DepartureAirport"] == "TRV"
-                assert params["ArrivalAirport"] == "DEL"
+                if "CarrierCode" in params:
+                    assert params["CarrierCode"] == "AI"
+                else:
+                    assert params["DepartureAirport"] == "TRV"
+                    assert params["ArrivalAirport"] == "DEL"
                 return _FakeResp(
                     200,
                     {
@@ -594,6 +597,11 @@ def test_oag_flight_info_connections_master_data_and_rotation(client: TestClient
     master = oag.get_airport_master_data("TRV")
     assert master is not None
     assert master["source"] == "OAG_MASTER_DATA"
+
+    # Also verify cached carrier lookup (up to 10 flights with Limit<=10)
+    carrier_flights = oag.get_carrier_flights("AI", departure_date="2026-12-12", limit=10)
+    assert len(carrier_flights) >= 1
+    assert carrier_flights[0]["is_live_external"] is True
     get_settings.cache_clear()
 
 
@@ -735,3 +743,42 @@ def test_multi_airline_isolation_and_smart_recovery(client: TestClient):
     assert s_upd.status_code == 200
     assert s_upd.json()["code"] == "6E"
     assert s_upd.json()["meal_delay_threshold_min"] == 75
+
+    # Verify unified staff Passengers & Recovery fields + baggage stages + ON_TIME restore
+    staff_rows = client.get("/api/v1/ops/passengers", headers=ai_h).json()
+    matched_row = next(r for r in staff_rows if r["booking_id"] == ai_booking["id"])
+    assert matched_row["original_flight"] == "AI204"
+    assert matched_row["alternative_flight"] == fastest["target_flight_number"]
+    assert matched_row["recovery_stage_label"] == "Rebooked"
+    assert matched_row["rebooking_status"] == "REBOOKED"
+
+    # Baggage scan with airport_code, terminal & AVAILABLE_FOR_COLLECTION reflects in passenger tracker
+    bag_scan = client.post(
+        "/api/v1/ops/baggage/scan",
+        headers=ai_h,
+        json={
+            "baggage_tag": ai_booking["baggage_tag"],
+            "stage": "AVAILABLE_FOR_COLLECTION",
+            "airport_code": "DEL",
+            "terminal": "T3",
+            "location": "Arrivals Belt 7",
+            "notes": "Delivered to collection belt",
+        },
+    )
+    assert bag_scan.status_code == 200, bag_scan.text
+    pax_bag = client.get(f"/api/v1/baggage/{ai_booking['baggage_tag']}", headers=px_h).json()
+    assert pax_bag["current_stage"] == "AVAILABLE_FOR_COLLECTION"
+    assert "DEL" in pax_bag["current_location"]
+    assert pax_bag["events"][-1]["airport_code"] == "DEL"
+    assert pax_bag["events"][-1]["terminal"] == "T3"
+
+    # Restore AI204 -> verifies /ops/flights booked_passengers & clean ON_TIME recovery reset
+    restore_resp = client.post(
+        "/api/v1/ops/flights/AI204/disrupt",
+        headers=ai_h,
+        json={"status": "ON_TIME", "delay_minutes": 0, "trigger_recovery": False},
+    )
+    assert restore_resp.status_code == 200
+    assert restore_resp.json()["status"] == "ON_TIME"
+    ops_flights = client.get("/api/v1/ops/flights", headers=ai_h).json()
+    assert any("booked_passengers" in fl for fl in ops_flights)

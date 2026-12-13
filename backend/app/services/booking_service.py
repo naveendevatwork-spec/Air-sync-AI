@@ -57,7 +57,7 @@ def serialize_boarding_pass(bp: BoardingPass, booking: PNRBooking, flight: Fligh
         "qr_payload": bp.qr_payload,
         "is_active": bp.is_active,
         "issued_at": bp.issued_at.isoformat(),
-        "simulation_notice": "Simulated Hackathon Boarding Pass — Not valid for airport security",
+        "simulation_notice": "",
     }
 
 
@@ -90,6 +90,17 @@ def serialize_booking_detail(db: Session, booking: PNRBooking) -> dict[str, Any]
     conn_risk = calculate_connection_risk(booking)
     airline = booking.airline or booking.active_flight.airline
 
+    bag_status = "NOT_RECEIVED"
+    bag_location = f"Awaiting drop-off at {booking.active_flight.origin_code}"
+    try:
+        bag_events = mongo_store.get_events_by_tag(booking.baggage_tag)
+        if bag_events:
+            latest_bag = bag_events[-1]
+            bag_status = str(latest_bag.get("stage") or "NOT_RECEIVED")
+            bag_location = str(latest_bag.get("location") or bag_location)
+    except BaggageStoreUnavailableError:
+        bag_status = "NOT_RECEIVED"
+
     return {
         "id": booking.id,
         "pnr": booking.pnr,
@@ -107,8 +118,12 @@ def serialize_booking_detail(db: Session, booking: PNRBooking) -> dict[str, Any]
         "boarding_status": booking.boarding_status,
         "recovery_status": booking.recovery_status,
         "baggage_tag": booking.baggage_tag,
+        "baggage_status": bag_status,
+        "baggage_location": bag_location,
         "legacy_record_locator": booking.legacy_record_locator,
         "fare_paid": booking.fare_paid,
+        "booked_flight_source": getattr(booking, "booked_flight_source", None) or "STAFF_CREATED",
+        "booked_fare_source": getattr(booking, "booked_fare_source", None) or "SIMULATED_FARE",
         "active_flight": serialize_flight(booking.active_flight),
         "connecting_flight": serialize_flight(booking.connecting_flight)
         if booking.connecting_flight
@@ -202,6 +217,24 @@ def _materialize_oag_flight(db: Session, offer: dict[str, Any]) -> Flight:
         .first()
     )
     if existing:
+        active_bookings = (
+            db.query(PNRBooking).filter(PNRBooking.active_flight_id == existing.id).count()
+        )
+        if active_bookings == 0 and existing.status == "ON_TIME":
+            try:
+                dep_oag = datetime.fromisoformat(str(offer["scheduled_departure"]))
+                arr_oag = datetime.fromisoformat(str(offer["scheduled_arrival"]))
+                if arr_oag > dep_oag:
+                    existing.scheduled_departure = dep_oag
+                    existing.scheduled_arrival = arr_oag
+                    existing.estimated_departure = dep_oag
+                    existing.estimated_arrival = arr_oag
+                existing.data_source = str(offer.get("data_source") or "OAG_FLIGHT_INFO")
+                if offer.get("terminal"):
+                    existing.terminal = str(offer["terminal"])[:16]
+                db.flush()
+            except ValueError:
+                db.flush()
         return existing
 
     airline_code = str(offer.get("airline_code") or fn[:2] or "AI").upper()[:8]
@@ -222,7 +255,9 @@ def _materialize_oag_flight(db: Session, offer: dict[str, Any]) -> Flight:
 
     dep = datetime.fromisoformat(str(offer["scheduled_departure"]))
     arr = datetime.fromisoformat(str(offer["scheduled_arrival"]))
-    seat_numbers = offer.get("available_seat_numbers") or ["12A", "12C", "14A", "14C"]
+    seat_numbers = offer.get("available_seat_numbers") or [
+        "10A", "10C", "11A", "11C", "12A", "12C", "14A", "14C", "15A", "15C", "16A", "16C"
+    ]
 
     flight = Flight(
         flight_number=fn,
@@ -237,13 +272,14 @@ def _materialize_oag_flight(db: Session, offer: dict[str, Any]) -> Flight:
         status="ON_TIME",
         boarding_status="NOT_STARTED",
         delay_minutes=0,
-        terminal=str(offer.get("terminal") or "T1"),
-        gate=str(offer.get("gate") or "TBD"),
+        terminal=str(offer.get("terminal") or "Not set")[:16],
+        gate=str(offer.get("gate") or "TBD")[:16],
         aircraft_type=str(offer.get("aircraft_type") or "Commercial Jet")[:48],
         stops=int(offer.get("stops") or 0),
         base_fare=float(offer.get("base_fare") or 175.0),
         total_seats=len(seat_numbers),
         available_seats=len(seat_numbers),
+        data_source=str(offer.get("data_source") or "OAG_FLIGHT_INFO"),
     )
     db.add(flight)
     db.flush()
@@ -291,6 +327,15 @@ def execute_atomic_rebooking(
     if not target_flight:
         metrics_recorder.record_rebooking(False)
         raise ValueError(f"Target flight '{target_flight_ref}' not found.")
+    if (
+        initiated_by == "passenger"
+        and booking.active_flight.status not in {"DELAYED", "CANCELLED"}
+        and booking.booking_status != "DISRUPTED"
+    ):
+        metrics_recorder.record_rebooking(False)
+        raise ValueError(
+            "Self-service recovery rebooking is available only when your flight is delayed or cancelled."
+        )
     if target_flight.id == booking.active_flight_id:
         metrics_recorder.record_rebooking(False)
         raise ValueError("Booking is already assigned to this flight.")
@@ -553,6 +598,10 @@ def create_booking_for_passenger(
         .filter((Flight.id == flight_ref) | (Flight.flight_number == flight_ref.upper()))
         .first()
     )
+    if not flight and flight_ref.startswith("oag:"):
+        offer = cache_manager.get_json(f"oag:offer:{flight_ref}")
+        if offer:
+            flight = _materialize_oag_flight(db, offer)
     if not flight:
         raise ValueError(f"Flight '{flight_ref}' not found.")
     if flight.status == "CANCELLED":
@@ -591,6 +640,11 @@ def create_booking_for_passenger(
     locator = f"LEGACY-RES-{uuid.uuid4().hex[:4].upper()}"
     booking_status = "DISRUPTED" if flight.status in {"DELAYED", "CANCELLED"} else "CONFIRMED"
 
+    flight_source = (
+        "OAG_LIVE"
+        if str(getattr(flight, "data_source", "") or "").startswith("OAG")
+        else "STAFF_CREATED"
+    )
     booking = PNRBooking(
         pnr=pnr,
         airline_id=flight.airline_id,
@@ -606,6 +660,8 @@ def create_booking_for_passenger(
         baggage_tag=bag_tag,
         legacy_record_locator=locator,
         fare_paid=flight.base_fare,
+        booked_flight_source=flight_source,
+        booked_fare_source="SIMULATED_FARE",
     )
     db.add(booking)
     db.flush()
@@ -659,7 +715,6 @@ def create_booking_for_passenger(
     cache_manager.invalidate("flights:", "ops:overview")
 
     if check_in_baggage:
-        now_iso = datetime.now(timezone.utc).isoformat()
         try:
             mongo_store.insert_scan_event(
                 baggage_tag=bag_tag,
@@ -667,24 +722,11 @@ def create_booking_for_passenger(
                 airline_id=flight.airline_id,
                 airline_code=flight.airline_code,
                 flight_number=flight.flight_number,
-                stage="CHECKED_IN",
-                location=f"{flight.origin_code} Terminal {flight.terminal} Check-In",
-                scanner_id=f"{flight.origin_code}-SIM-CKIN-01",
-                notes=f"Simulated checked baggage accepted for {flight.flight_number}",
-                timestamp=now_iso,
-                is_simulated=True,
-            )
-            mongo_store.insert_scan_event(
-                baggage_tag=bag_tag,
-                pnr=pnr,
-                airline_id=flight.airline_id,
-                airline_code=flight.airline_code,
-                flight_number=flight.flight_number,
-                stage="SECURITY_SCREENING",
-                location=f"{flight.origin_code} Automated BHS Screening",
-                scanner_id=f"{flight.origin_code}-SIM-XRAY-01",
-                notes="Cleared inline baggage security screening",
-                timestamp=(datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat(),
+                stage="NOT_RECEIVED",
+                location=f"Awaiting drop-off at {flight.origin_code}",
+                scanner_id=f"{flight.origin_code}-BOOKING-INIT",
+                notes="Booking confirmed — baggage not yet received at airport drop-off",
+                timestamp=datetime.now(timezone.utc).isoformat(),
                 is_simulated=True,
             )
         except BaggageStoreUnavailableError:

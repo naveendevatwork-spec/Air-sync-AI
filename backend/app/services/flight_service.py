@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.integrations.mongodb_store import BaggageStoreUnavailableError, mongo_store
 from app.integrations.oag_client import oag_client
@@ -25,10 +26,32 @@ from app.services.recovery_service import (
     create_notification,
     generate_recovery_offers_for_booking,
 )
+from app.services.voucher_service import auto_unlock_disruption_vouchers
 from sqlalchemy.orm import Session, joinedload
+
+SUPPORTED_SEARCH_AIRLINES: dict[str, str] = {
+    "AI": "Air India",
+    "6E": "IndiGo",
+    "QP": "Akasa Air",
+    "SG": "SpiceJet",
+}
+
+
+def _to_local_date_str(dt: datetime, tz_name: str | None) -> str:
+    aware = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+    try:
+        tz = ZoneInfo(tz_name or "Asia/Kolkata")
+    except Exception:
+        tz = timezone.utc
+    return aware.astimezone(tz).strftime("%Y-%m-%d")
 
 
 def serialize_flight(flight: Flight) -> dict[str, Any]:
+    ds = getattr(flight, "data_source", None) or "SYNTHETIC_DB"
+    is_oag = str(ds).startswith("OAG")
+    dep = flight.estimated_departure
+    arr = flight.estimated_arrival
+    dur_min = max(30, int((arr - dep).total_seconds() // 60)) if dep and arr else None
     return {
         "id": flight.id,
         "flight_number": flight.flight_number,
@@ -56,8 +79,183 @@ def serialize_flight(flight: Flight) -> dict[str, Any]:
         "base_fare": flight.base_fare,
         "total_seats": flight.total_seats,
         "available_seats": flight.available_seats,
-        "data_source": "SYNTHETIC_DB",
-        "is_live_external": False,
+        "duration_minutes": dur_min,
+        "data_source": ds,
+        "source_type": "OAG_LIVE" if is_oag else "STAFF_CREATED",
+        "source_label": "OAG Live Schedule" if is_oag else "Staff Created Simulation",
+        "fare_source": "SIMULATED_FARE",
+        "fare_source_label": "Simulated Fare",
+        "is_live_external": is_oag,
+    }
+
+
+def unified_flight_search(
+    db: Session,
+    *,
+    origin: str | None = None,
+    destination: str | None = None,
+    date_str: str | None = None,
+    airline_code: str | None = None,
+    passengers: int = 1,
+    include_oag: bool = True,
+    page: int = 1,
+    page_size: int = 25,
+) -> dict[str, Any]:
+    """Merge OAG live schedules and staff-created DB flights, filtered to 4 carriers and deduplicated."""
+    orig = origin.strip().upper() if origin else None
+    dest = destination.strip().upper() if destination else None
+    carrier = airline_code.strip().upper() if airline_code else None
+    target_date = date_str.strip()[:10] if date_str and date_str.strip() else None
+    pax_req = max(1, int(passengers or 1))
+
+    if carrier and carrier not in SUPPORTED_SEARCH_AIRLINES:
+        return {
+            "flights": [],
+            "total_count": 0,
+            "oag_count": 0,
+            "staff_count": 0,
+            "page": page,
+            "page_size": page_size,
+            "oag_status": "skipped",
+            "oag_error": None,
+            "bookable_flights": [],
+            "oag_external_schedules": [],
+            "inventory_notice": "Only IndiGo, Air India, Akasa Air, and SpiceJet are included in passenger search.",
+        }
+
+    # 1. Query DB flights (staff-created simulated flights + synced OAG flights)
+    q = (
+        db.query(Flight)
+        .options(
+            joinedload(Flight.airline),
+            joinedload(Flight.origin),
+            joinedload(Flight.destination),
+        )
+        .filter(
+            Flight.status != "CANCELLED",
+            Flight.available_seats >= pax_req,
+            Flight.airline_code.in_(list(SUPPORTED_SEARCH_AIRLINES.keys())),
+        )
+    )
+    if orig:
+        q = q.filter(Flight.origin_code == orig)
+    if dest:
+        q = q.filter(Flight.destination_code == dest)
+    if carrier:
+        q = q.filter(Flight.airline_code == carrier)
+
+    db_rows = q.order_by(Flight.scheduled_departure.asc()).all()
+    if target_date:
+        db_rows = [
+            f
+            for f in db_rows
+            if _to_local_date_str(
+                f.scheduled_departure, f.origin.timezone_name if f.origin else "Asia/Kolkata"
+            )
+            == target_date
+        ]
+
+    airport_map = {a.code: a for a in db.query(Airport).all()}
+    merged_by_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+
+    for f in db_rows:
+        item = serialize_flight(f)
+        tz_name = f.origin.timezone_name if f.origin else "Asia/Kolkata"
+        local_day = target_date or _to_local_date_str(f.scheduled_departure, tz_name)
+        dedup_key = (
+            f.flight_number.upper(),
+            f.origin_code.upper(),
+            f.destination_code.upper(),
+            local_day,
+        )
+        merged_by_key[dedup_key] = item
+
+    # 2. Fetch live OAG flight schedules for route + date when route is selected
+    oag_status = "disabled"
+    oag_error: str | None = None
+    if include_oag and orig and dest:
+        raw_oag, oag_status, oag_error = oag_client.get_flight_instances_with_status(
+            origin_code=orig,
+            destination_code=dest,
+            departure_date=target_date,
+            carrier_code=carrier,
+            limit=10,
+        )
+        for oag_item in raw_oag:
+            ac = str(oag_item.get("airline_code") or "").upper()
+            if ac not in SUPPORTED_SEARCH_AIRLINES:
+                continue
+            if carrier and ac != carrier:
+                continue
+
+            fn = str(oag_item["flight_number"]).upper()
+            o_orig = str(oag_item["origin_code"]).upper()
+            o_dest = str(oag_item["destination_code"]).upper()
+            o_day = target_date or str(oag_item["scheduled_departure"])[:10]
+            dedup_key = (fn, o_orig, o_dest, o_day)
+            if dedup_key in merged_by_key:
+                # Existing DB record already holds authoritative seat/status state; preserve OAG source if OAG-backed
+                continue
+
+            ap_orig = airport_map.get(o_orig)
+            ap_dest = airport_map.get(o_dest)
+            existing_fn_match = db.query(Flight).filter(Flight.flight_number == fn).first()
+            open_seats_val = (
+                existing_fn_match.available_seats
+                if existing_fn_match is not None
+                else int(oag_item.get("available_seats") or 16)
+            )
+            total_seats_val = (
+                existing_fn_match.total_seats
+                if existing_fn_match is not None
+                else int(oag_item.get("total_seats") or 16)
+            )
+            if open_seats_val < pax_req:
+                continue
+            normalized = {
+                **oag_item,
+                "airline_name": SUPPORTED_SEARCH_AIRLINES[ac],
+                "origin_city": ap_orig.city if ap_orig else oag_item.get("origin_city", o_orig),
+                "destination_city": ap_dest.city
+                if ap_dest
+                else oag_item.get("destination_city", o_dest),
+                "available_seats": open_seats_val,
+                "total_seats": total_seats_val,
+                "source_type": "OAG_LIVE",
+                "source_label": "OAG Live Schedule",
+                "fare_source": "SIMULATED_FARE",
+                "fare_source_label": "Simulated Fare",
+                "is_live_external": True,
+            }
+            merged_by_key[dedup_key] = normalized
+
+    all_flights = list(merged_by_key.values())
+    all_flights.sort(key=lambda x: str(x.get("estimated_departure") or x.get("scheduled_departure") or ""))
+
+    total_count = len(all_flights)
+    oag_count = sum(1 for item in all_flights if item.get("source_type") == "OAG_LIVE")
+    staff_count = total_count - oag_count
+
+    safe_page = max(1, page)
+    safe_size = min(max(1, page_size), 50)
+    start = (safe_page - 1) * safe_size
+    paged = all_flights[start : start + safe_size]
+
+    return {
+        "flights": paged,
+        "total_count": total_count,
+        "oag_count": oag_count,
+        "staff_count": staff_count,
+        "page": safe_page,
+        "page_size": safe_size,
+        "oag_status": oag_status,
+        "oag_error": oag_error,
+        "bookable_flights": paged,
+        "oag_external_schedules": [],
+        "inventory_notice": (
+            "Unified results merge live OAG schedules and staff-created simulated flights across "
+            "IndiGo, Air India, Akasa Air, and SpiceJet using simulated booking inventory & fares."
+        ),
     }
 
 
@@ -92,11 +290,14 @@ def list_flights(
         query = query.filter(Flight.destination_code == destination.upper())
     flights = query.order_by(Flight.scheduled_departure.asc()).all()
     if date_str:
-        target_date = date_str[:10]
+        target_date = date_str.strip()[:10]
         flights = [
             f
             for f in flights
-            if f.scheduled_departure.strftime("%Y-%m-%d") == target_date
+            if _to_local_date_str(
+                f.scheduled_departure, f.origin.timezone_name if f.origin else "Asia/Kolkata"
+            )
+            == target_date
         ]
     data = [serialize_flight(f) for f in flights]
     cache_manager.set_json(cache_key, data, ttl_seconds=20)
@@ -339,6 +540,8 @@ def apply_flight_disruption(
         flight.estimated_arrival = flight.scheduled_arrival
         flight.delay_minutes = 0
         flight.disruption_reason = None
+        if flight.boarding_status in {"DEPARTED", "LANDED"}:
+            flight.boarding_status = "NOT_STARTED"
     elif status == "BOARDING":
         flight.boarding_status = "BOARDING"
     elif status == "DEPARTED":
@@ -413,10 +616,21 @@ def apply_flight_disruption(
                 if trigger_recovery
                 else []
             )
+            unlocked_vouchers = auto_unlock_disruption_vouchers(
+                db,
+                booking=b,
+                actor_id=actor_id,
+                actor_role=actor_role or "staff",
+            )
             msg = (
                 f"Flight {flight.flight_number} ({flight.origin_code}->{flight.destination_code}) is {status}"
                 + (f" by {flight.delay_minutes}m." if flight.delay_minutes else ".")
                 + (f" {len(offers)} recovery option(s) are ready." if offers else "")
+                + (
+                    " QR-code Food & Hotel vouchers have been automatically unlocked."
+                    if unlocked_vouchers
+                    else ""
+                )
             )
             create_notification(
                 db,
@@ -438,6 +652,7 @@ def apply_flight_disruption(
                     "status": status,
                     "delay_minutes": flight.delay_minutes,
                     "offers_count": len(offers),
+                    "unlocked_vouchers": [v.voucher_type for v in unlocked_vouchers],
                     "message": msg,
                 }
             )
@@ -451,6 +666,47 @@ def apply_flight_disruption(
             title=f"{flight.flight_number} marked {status}",
             message=f"{len(bookings)} passenger booking(s) affected. Recovery offers generated: {trigger_recovery}.",
         )
+    elif status == "ON_TIME":
+        from app.models.entities import RecoveryOffer
+
+        for b in bookings:
+            if b.booking_status == "DISRUPTED":
+                b.booking_status = "CONFIRMED"
+                if b.recovery_status in {"OFFERED", "NONE", "DECLINED"}:
+                    b.recovery_status = "NONE"
+                pending_offers = (
+                    db.query(RecoveryOffer)
+                    .filter(
+                        RecoveryOffer.booking_id == b.id,
+                        RecoveryOffer.status == "PENDING",
+                    )
+                    .all()
+                )
+                for off in pending_offers:
+                    off.status = "EXPIRED"
+                msg = f"Flight {flight.flight_number} ({flight.origin_code}->{flight.destination_code}) has been restored to ON TIME."
+                create_notification(
+                    db,
+                    user_id=b.passenger.user_id,
+                    airline_id=flight.airline_id,
+                    booking_id=b.id,
+                    flight_id=flight.id,
+                    audience="PASSENGER",
+                    notification_type="STATUS_RESTORED",
+                    title=f"Flight {flight.flight_number} Restored ON TIME",
+                    message=msg,
+                )
+                notified_payloads.append(
+                    {
+                        "user_id": b.passenger.user_id,
+                        "airline_id": flight.airline_id,
+                        "pnr": b.pnr,
+                        "flight_number": flight.flight_number,
+                        "status": "ON_TIME",
+                        "delay_minutes": 0,
+                        "message": msg,
+                    }
+                )
     elif gate and gate != old_gate:
         for b in bookings:
             msg = f"Gate changed to {flight.terminal} / Gate {flight.gate} for {flight.flight_number}."
@@ -542,6 +798,7 @@ def create_flight(
         base_fare=base_fare,
         total_seats=seat_count,
         available_seats=seat_count,
+        data_source="STAFF_CREATED",
     )
     db.add(flight)
     db.flush()
@@ -663,6 +920,251 @@ def update_flight_details(
     return flight, notifs
 
 
+_COMMON_AIRPORT_CITIES: dict[str, tuple[str, str]] = {
+    "DEL": ("New Delhi", "India"),
+    "BOM": ("Mumbai", "India"),
+    "BLR": ("Bengaluru", "India"),
+    "TRV": ("Thiruvananthapuram", "India"),
+    "MAA": ("Chennai", "India"),
+    "HYD": ("Hyderabad", "India"),
+    "CCU": ("Kolkata", "India"),
+    "COK": ("Kochi", "India"),
+    "GOX": ("Goa Mopa", "India"),
+    "PNQ": ("Pune", "India"),
+    "NAG": ("Nagpur", "India"),
+    "DXB": ("Dubai", "UAE"),
+    "SIN": ("Singapore", "Singapore"),
+    "ICN": ("Seoul Incheon", "South Korea"),
+    "JED": ("Jeddah", "Saudi Arabia"),
+    "RUH": ("Riyadh", "Saudi Arabia"),
+    "YVR": ("Vancouver", "Canada"),
+    "YUL": ("Montreal", "Canada"),
+    "ADD": ("Addis Ababa", "Ethiopia"),
+    "DAR": ("Dar es Salaam", "Tanzania"),
+    "LHR": ("London Heathrow", "UK"),
+}
+
+
+def sync_oag_route_flights_for_airline(
+    db: Session,
+    *,
+    airline: Airline,
+    origin_code: str,
+    destination_code: str,
+    date_str: str | None = None,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Fetch cached OAG flights for a specific route & date and upsert matching carrier flights."""
+    from app.core.seed import _seat_layout
+
+    orig = origin_code.strip().upper()
+    dest = destination_code.strip().upper()
+    if not orig or not dest or orig == dest:
+        return []
+
+    oag_items, _, _ = oag_client.get_flight_instances_with_status(
+        origin_code=orig,
+        destination_code=dest,
+        departure_date=date_str,
+        carrier_code=airline.code,
+        limit=limit,
+    )
+    if not oag_items:
+        return []
+
+    for code in (orig, dest):
+        if not db.query(Airport).filter(Airport.code == code).first():
+            city, country = _COMMON_AIRPORT_CITIES.get(code, (code, "International"))
+            db.add(
+                Airport(
+                    code=code,
+                    name=f"{city} International Airport",
+                    city=city,
+                    country=country,
+                )
+            )
+            db.flush()
+
+    synced: list[Flight] = []
+    for idx, item in enumerate(oag_items):
+        if str(item.get("airline_code") or "").upper() != airline.code.upper():
+            continue
+        fn = str(item["flight_number"]).upper()
+        dep_dt = datetime.fromisoformat(str(item["scheduled_departure"]))
+        arr_dt = datetime.fromisoformat(str(item["scheduled_arrival"]))
+        if arr_dt <= dep_dt:
+            arr_dt = dep_dt + timedelta(hours=2)
+
+        existing = db.query(Flight).filter(Flight.flight_number == fn).first()
+        if existing:
+            booked_count = (
+                db.query(PNRBooking).filter(PNRBooking.active_flight_id == existing.id).count()
+            )
+            if existing.status == "ON_TIME" and booked_count == 0:
+                existing.scheduled_departure = dep_dt
+                existing.scheduled_arrival = arr_dt
+                existing.estimated_departure = dep_dt
+                existing.estimated_arrival = arr_dt
+                existing.origin_code = orig
+                existing.destination_code = dest
+                existing.data_source = str(item.get("data_source") or "OAG_FLIGHT_INFO")
+                if item.get("terminal"):
+                    existing.terminal = str(item["terminal"])[:16]
+            synced.append(existing)
+            continue
+
+        seat_count = 16
+        flight = Flight(
+            flight_number=fn,
+            airline_code=airline.code,
+            airline_id=airline.id,
+            origin_code=orig,
+            destination_code=dest,
+            scheduled_departure=dep_dt,
+            scheduled_arrival=arr_dt,
+            estimated_departure=dep_dt,
+            estimated_arrival=arr_dt,
+            status="ON_TIME",
+            boarding_status="NOT_STARTED",
+            delay_minutes=0,
+            terminal=str(item.get("terminal") or airline.default_terminal or "T1")[:16],
+            gate=f"A{(idx % 8) + 1}",
+            aircraft_type=str(item.get("aircraft_type") or "Commercial Jet")[:48],
+            stops=int(item.get("stops") or 0),
+            base_fare=float(item.get("base_fare") or 175.0),
+            total_seats=seat_count,
+            available_seats=seat_count,
+            data_source=str(item.get("data_source") or "OAG_FLIGHT_INFO"),
+        )
+        db.add(flight)
+        db.flush()
+        for seat_num, cabin, pos in _seat_layout(seat_count):
+            db.add(
+                FlightSeat(
+                    flight_id=flight.id,
+                    seat_number=seat_num,
+                    cabin_class=cabin,
+                    seat_position=pos,
+                    is_available=True,
+                )
+            )
+        synced.append(flight)
+
+    db.commit()
+    cache_manager.invalidate("flights:", "ops:overview")
+    return [serialize_flight(f) for f in synced]
+
+
+def sync_oag_flights_for_airline(
+    db: Session,
+    *,
+    airline: Airline,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Fetch up to 10 cached OAG live flights for an airline and persist them as bookable/manageable DB flights."""
+    from app.core.seed import _seat_layout
+
+    oag_items = oag_client.get_carrier_flights(airline.code, limit=limit)
+    if not oag_items:
+        return []
+
+    synced: list[Flight] = []
+    for idx, item in enumerate(oag_items[:limit]):
+        fn = str(item["flight_number"]).upper()
+        orig = str(item["origin_code"]).upper()[:8]
+        dest = str(item["destination_code"]).upper()[:8]
+        if not fn or not orig or not dest or orig == dest:
+            continue
+
+        for code in (orig, dest):
+            if not db.query(Airport).filter(Airport.code == code).first():
+                city, country = _COMMON_AIRPORT_CITIES.get(code, (code, "International"))
+                db.add(
+                    Airport(
+                        code=code,
+                        name=f"{city} International Airport",
+                        city=city,
+                        country=country,
+                    )
+                )
+                db.flush()
+
+        dep_dt = datetime.fromisoformat(str(item["scheduled_departure"]))
+        arr_dt = datetime.fromisoformat(str(item["scheduled_arrival"]))
+        if arr_dt <= dep_dt:
+            arr_dt = dep_dt + timedelta(hours=2)
+
+        existing = db.query(Flight).filter(Flight.flight_number == fn).first()
+        if existing:
+            # Never overwrite an actively disrupted or passenger-booked schedule
+            booked_count = (
+                db.query(PNRBooking).filter(PNRBooking.active_flight_id == existing.id).count()
+            )
+            if existing.status == "ON_TIME" and booked_count == 0:
+                existing.scheduled_departure = dep_dt
+                existing.scheduled_arrival = arr_dt
+                existing.estimated_departure = dep_dt
+                existing.estimated_arrival = arr_dt
+                existing.origin_code = orig
+                existing.destination_code = dest
+                existing.terminal = str(item.get("terminal") or existing.terminal or "T1")
+                existing.aircraft_type = str(item.get("aircraft_type") or existing.aircraft_type)[:48]
+            existing.data_source = str(item.get("data_source") or "OAG_FLIGHT_INFO")
+            synced.append(existing)
+            continue
+
+        seat_count = 16
+        flight = Flight(
+            flight_number=fn,
+            airline_code=airline.code,
+            airline_id=airline.id,
+            origin_code=orig,
+            destination_code=dest,
+            scheduled_departure=dep_dt,
+            scheduled_arrival=arr_dt,
+            estimated_departure=dep_dt,
+            estimated_arrival=arr_dt,
+            status="ON_TIME",
+            boarding_status="NOT_STARTED",
+            delay_minutes=0,
+            terminal=str(item.get("terminal") or airline.default_terminal or "T1"),
+            gate=f"A{(idx % 8) + 1}",
+            aircraft_type=str(item.get("aircraft_type") or "Commercial Jet")[:48],
+            stops=int(item.get("stops") or 0),
+            base_fare=float(item.get("base_fare") or 175.0),
+            total_seats=seat_count,
+            available_seats=seat_count,
+            data_source=str(item.get("data_source") or "OAG_FLIGHT_INFO"),
+        )
+        db.add(flight)
+        db.flush()
+        for seat_num, cabin, pos in _seat_layout(seat_count):
+            db.add(
+                FlightSeat(
+                    flight_id=flight.id,
+                    seat_number=seat_num,
+                    cabin_class=cabin,
+                    seat_position=pos,
+                    is_available=True,
+                )
+            )
+        synced.append(flight)
+
+    db.commit()
+    cache_manager.invalidate("flights:", "ops:overview")
+    hydrated_ids = [f.id for f in synced]
+    if not hydrated_ids:
+        return []
+    hydrated = (
+        db.query(Flight)
+        .options(joinedload(Flight.airline), joinedload(Flight.origin), joinedload(Flight.destination))
+        .filter(Flight.id.in_(hydrated_ids))
+        .order_by(Flight.scheduled_departure.asc())
+        .all()
+    )
+    return [serialize_flight(f) for f in hydrated]
+
+
 def get_airport_info(db: Session, airport_code: str) -> dict[str, Any] | None:
     cache_key = f"airports:{airport_code.upper()}"
     cached = cache_manager.get_json(cache_key)
@@ -691,7 +1193,12 @@ def get_airport_info(db: Session, airport_code: str) -> dict[str, Any] | None:
 
 
 def compute_ops_overview(db: Session, airline: Airline) -> dict[str, Any]:
-    flights = db.query(Flight).filter(Flight.airline_id == airline.id).all()
+    flights = (
+        db.query(Flight)
+        .options(joinedload(Flight.origin))
+        .filter(Flight.airline_id == airline.id)
+        .all()
+    )
     bookings = (
         db.query(PNRBooking)
         .options(joinedload(PNRBooking.active_flight))
@@ -708,7 +1215,7 @@ def compute_ops_overview(db: Session, airline: Airline) -> dict[str, Any]:
         .count()
     )
 
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_str = _to_local_date_str(datetime.now(timezone.utc), "Asia/Kolkata")
     booking_tags = {b.baggage_tag for b in bookings}
 
     try:
@@ -724,6 +1231,7 @@ def compute_ops_overview(db: Session, airline: Airline) -> dict[str, Any]:
     latest_by_tag: dict[str, str] = {}
     for ev in bag_events:
         latest_by_tag[ev["baggage_tag"]] = ev["stage"]
+    exception_stages = {"EXCEPTION", "DELAYED", "MISROUTED", "MISSING"}
 
     affected = [
         b
@@ -746,7 +1254,12 @@ def compute_ops_overview(db: Session, airline: Airline) -> dict[str, Any]:
         "total_flights": len(flights),
         "total_upcoming_flights": sum(1 for f in flights if f.status not in {"LANDED", "CANCELLED"}),
         "flights_operating_today": sum(
-            1 for f in flights if f.scheduled_departure.strftime("%Y-%m-%d") == today_str
+            1
+            for f in flights
+            if _to_local_date_str(
+                f.scheduled_departure, f.origin.timezone_name if f.origin else "Asia/Kolkata"
+            )
+            == today_str
         ),
         "on_time_flights": sum(1 for f in flights if f.status == "ON_TIME"),
         "scheduled_flights": sum(1 for f in flights if f.status in {"ON_TIME", "BOARDING"}),
@@ -763,6 +1276,8 @@ def compute_ops_overview(db: Session, airline: Airline) -> dict[str, Any]:
         "vouchers_issued": len(vouchers),
         "vouchers_redeemed": sum(1 for v in vouchers if v.status == "REDEEMED"),
         "baggage_transfers": sum(1 for ev in bag_events if ev.get("stage") == "TRANSFER"),
-        "baggage_exceptions": sum(1 for st in latest_by_tag.values() if st == "EXCEPTION"),
+        "baggage_exceptions": sum(
+            1 for st in latest_by_tag.values() if st in exception_stages
+        ),
         "operational_alerts": alerts_count,
     }

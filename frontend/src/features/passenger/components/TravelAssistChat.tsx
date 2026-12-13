@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Bot, RotateCcw, Sparkles } from 'lucide-react';
+import { RotateCcw } from 'lucide-react';
 import { api } from '../../../services/api';
 import type {
   AgentChatResponse,
@@ -402,18 +402,37 @@ export const TravelAssistChat: React.FC<Props> = ({
     <div className="chat-workspace">
       <div className="chat-header">
         <div className="chat-header-left">
-          <div className="assist-logo-badge">
-            <Bot size={19} />
-          </div>
-          <div>
-            <div className="assist-title-row">
-              <h3>Air sync AI Travel Assist</h3>
-              <span className="assist-live-badge">
-                <Sparkles size={11} /> Live AI
+          <div className="assist-hero-header-copy">
+            <div className="assist-hero-title-line">
+              <h3 className="assist-hero-title">
+                <span className="assist-brand-navy">Air sync AI</span>{' '}
+                <span className="assist-brand-gradient">Travel Assistant</span>
+              </h3>
+              <span className="assist-sparkle-mark" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+                  <defs>
+                    <linearGradient id="airsyncSparkleGrad" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stopColor="#2563eb" />
+                      <stop offset="100%" stopColor="#7c3aed" />
+                    </linearGradient>
+                  </defs>
+                  <path
+                    d="M11 2L13.1 7.9L19 10L13.1 12.1L11 18L8.9 12.1L3 10L8.9 7.9L11 2Z"
+                    fill="url(#airsyncSparkleGrad)"
+                  />
+                  <path
+                    d="M19 15L19.9 17.1L22 18L19.9 18.9L19 21L18.1 18.9L16 18L18.1 17.1L19 15Z"
+                    fill="#7c3aed"
+                  />
+                </svg>
+              </span>
+              <span className="assist-live-pill">
+                <span className="assist-live-dot" aria-hidden="true" />
+                <span>Live AI</span>
               </span>
             </div>
-            <p className="assist-subtitle">
-              Live flight recovery, policy assistance, and intelligent travel support
+            <p className="assist-hero-subtitle">
+              Live flight recovery, policy assistance, and intelligent travel support.
             </p>
           </div>
         </div>

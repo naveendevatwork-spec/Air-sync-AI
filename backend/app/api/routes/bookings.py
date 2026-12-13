@@ -102,6 +102,11 @@ def get_booking_alternatives(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if (
+        booking.active_flight.status not in {"DELAYED", "CANCELLED"}
+        and booking.booking_status != "DISRUPTED"
+    ):
+        return []
     return search_alternative_flights(db, booking)
 
 
@@ -322,6 +327,17 @@ async def respond_recovery_offer(
                 "to_flight": res["to_flight"],
                 "seat_number": res["seat_number"],
                 "legacy_confirmation": res["legacy_sync"]["confirmation_code"],
+            },
+        )
+    else:
+        b = res["booking"]
+        await event_bus.publish(
+            topic="booking-events",
+            event_type="RECOVERY_OFFER_DECLINED",
+            payload={
+                "pnr": b["pnr"],
+                "airline_id": b["airline_id"],
+                "user_id": current_user.id,
             },
         )
     return res

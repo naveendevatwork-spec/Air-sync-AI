@@ -131,40 +131,42 @@ export const PassengerLayout: React.FC<PassengerLayoutProps> = ({
       </aside>
 
       <div className="pax-main">
-        <header className="pax-topbar">
-          <div className="pax-mobile-brand">
-            <div className="pax-brand-mark" style={{ width: '32px', height: '32px', borderRadius: '9px' }}>
-              <Plane size={16} />
+        {!isAssistRoute && (
+          <header className="pax-topbar">
+            <div className="pax-mobile-brand">
+              <div className="pax-brand-mark" style={{ width: '32px', height: '32px', borderRadius: '9px' }}>
+                <Plane size={16} />
+              </div>
+              <span style={{ fontWeight: 800, fontSize: '15px', color: 'var(--pax-navy-900)' }}>
+                Air sync AI
+              </span>
             </div>
-            <span style={{ fontWeight: 800, fontSize: '15px', color: 'var(--pax-navy-900)' }}>
-              Air sync AI
-            </span>
-          </div>
 
-          <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--pax-muted)' }}>
-            Air sync AI Passenger
-          </div>
+            <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--pax-muted)' }}>
+              Air sync AI Passenger
+            </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span className={`badge ${wsConnected ? 'badge-green' : 'badge-amber'}`}>
-              {wsConnected ? <Wifi size={12} /> : <WifiOff size={12} />}
-              {wsConnected ? 'Live' : 'Syncing'}
-            </span>
-            <NavLink
-              to="/passenger/notifications"
-              className="btn btn-outline"
-              style={{ padding: '6px 10px', minHeight: '34px', position: 'relative' }}
-              aria-label="Notifications"
-            >
-              <Bell size={15} />
-              {unreadCount > 0 && (
-                <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--pax-royal-600)' }}>
-                  {unreadCount}
-                </span>
-              )}
-            </NavLink>
-          </div>
-        </header>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span className={`badge ${wsConnected ? 'badge-green' : 'badge-amber'}`}>
+                {wsConnected ? <Wifi size={12} /> : <WifiOff size={12} />}
+                {wsConnected ? 'Live' : 'Syncing'}
+              </span>
+              <NavLink
+                to="/passenger/notifications"
+                className="btn btn-outline"
+                style={{ padding: '6px 10px', minHeight: '34px', position: 'relative' }}
+                aria-label="Notifications"
+              >
+                <Bell size={15} />
+                {unreadCount > 0 && (
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--pax-royal-600)' }}>
+                    {unreadCount}
+                  </span>
+                )}
+              </NavLink>
+            </div>
+          </header>
+        )}
 
         <main className={`pax-content ${isAssistRoute ? 'pax-content-chat' : ''}`}>
           {liveAlert && (

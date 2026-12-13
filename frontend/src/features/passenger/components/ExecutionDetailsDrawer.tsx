@@ -68,7 +68,7 @@ export const ExecutionDetailsDrawer: React.FC<Props> = ({
               )}
             </div>
             <p className="exec-drawer-sub">
-              Real-time LangGraph pipeline &amp; backend service checks
+              Real-time AI verification &amp; service checks
             </p>
           </div>
           <button
@@ -119,7 +119,7 @@ export const ExecutionDetailsDrawer: React.FC<Props> = ({
 
         <div className="exec-steps-scroll">
           {steps.length === 0 ? (
-            <div className="exec-empty">Waiting for LangGraph execution events...</div>
+            <div className="exec-empty">Waiting for live verification steps...</div>
           ) : (
             steps.map((step) => (
               <div key={step.key} className={`exec-step-card status-${step.status}`}>

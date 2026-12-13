@@ -44,7 +44,10 @@ export const PassengerHomePage: React.FC<Props> = ({
   const [tripType, setTripType] = useState<'oneway' | 'roundtrip'>('oneway');
   const [origin, setOrigin] = useState('TRV');
   const [destination, setDestination] = useState('DEL');
-  const [departureDate, setDepartureDate] = useState('');
+  const todayStr = new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 10);
+  const [departureDate, setDepartureDate] = useState(todayStr);
   const [returnDate, setReturnDate] = useState('');
   const [passengers, setPassengers] = useState(1);
 
@@ -160,13 +163,15 @@ export const PassengerHomePage: React.FC<Props> = ({
               </div>
 
               <div>
-                <label className="label">Departure Date (Optional)</label>
+                <label className="label">Departure Date</label>
                 <input
                   className="input"
                   style={{ minHeight: '44px' }}
                   type="date"
+                  min={todayStr}
                   value={departureDate}
                   onChange={(e) => setDepartureDate(e.target.value)}
+                  required
                 />
               </div>
 
@@ -334,9 +339,19 @@ export const PassengerHomePage: React.FC<Props> = ({
                   </div>
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', color: 'var(--pax-muted)', borderTop: '1px solid var(--pax-border)', paddingTop: '10px', flexWrap: 'wrap', gap: '8px' }}>
-                    <div>
-                      PNR <strong className="mono" style={{ color: 'var(--pax-text)' }}>{b.pnr}</strong> •{' '}
-                      Seat <strong>{b.seat_number}</strong> • {formatDateTime(f.estimated_departure)}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <div>
+                        PNR <strong className="mono" style={{ color: 'var(--pax-text)' }}>{b.pnr}</strong> •{' '}
+                        Seat <strong>{b.seat_number}</strong> • {formatDateTime(f.estimated_departure)}
+                      </div>
+                      <Link
+                        to={`/passenger/trips/${b.id}?tab=baggage`}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', textDecoration: 'none', color: 'var(--pax-muted)' }}
+                      >
+                        <Luggage size={13} color="var(--pax-royal-600)" />
+                        <span>Baggage:</span>
+                        <StatusBadge status={b.baggage_status || 'NOT_RECEIVED'} />
+                      </Link>
                     </div>
                     <Link
                       to={`/passenger/trips/${b.id}`}
@@ -358,7 +373,7 @@ export const PassengerHomePage: React.FC<Props> = ({
         <div className="pax-assist-banner" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '14px' }}>
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--pax-violet-600)', fontWeight: 700, fontSize: '12px', letterSpacing: '0.05em' }}>
-              <Sparkles size={15} /> AI TRAVEL ASSIST (LANGGRAPH + POLICY RAG)
+              <Sparkles size={15} /> AI TRAVEL ASSIST
             </div>
             <h3 style={{ margin: '6px 0 6px', fontSize: '19px', fontWeight: 800, color: 'var(--pax-navy-900)' }}>
               Instant Airline Policy & Recovery Guidance

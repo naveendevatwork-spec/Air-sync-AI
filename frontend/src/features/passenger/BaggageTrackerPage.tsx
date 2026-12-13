@@ -5,14 +5,15 @@ import { formatDateTime } from '../../utils/format';
 import type { BaggageRecord } from '../../types';
 
 const STAGES = [
+  'NOT_RECEIVED',
   'CHECKED_IN',
-  'SECURITY_SCREENING',
   'LOADED',
   'IN_TRANSIT',
-  'TRANSFER',
   'ARRIVED',
-  'CAROUSEL',
+  'AVAILABLE_FOR_COLLECTION',
 ];
+
+const EXCEPTION_STAGES = new Set(['EXCEPTION', 'DELAYED', 'MISROUTED', 'MISSING']);
 
 export const BaggageTrackerPage: React.FC<{
   baggage: BaggageRecord | null;
@@ -31,7 +32,16 @@ export const BaggageTrackerPage: React.FC<{
     return <div className="card">No checked baggage record found for your active booking.</div>;
   }
 
-  const currentIdx = STAGES.indexOf(baggage.current_stage);
+  const normalizedStage =
+    baggage.current_stage === 'CAROUSEL'
+      ? 'AVAILABLE_FOR_COLLECTION'
+      : baggage.current_stage === 'TRANSFER'
+        ? 'IN_TRANSIT'
+        : baggage.current_stage === 'SECURITY_SCREENING'
+          ? 'CHECKED_IN'
+          : baggage.current_stage;
+  const currentIdx = STAGES.indexOf(normalizedStage);
+  const isException = EXCEPTION_STAGES.has(baggage.current_stage);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
@@ -59,26 +69,15 @@ export const BaggageTrackerPage: React.FC<{
           </div>
 
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            {baggage.is_simulated !== false && (
-              <span className="badge badge-amber">SIMULATED SCAN TELEMETRY</span>
-            )}
             <StatusBadge status={baggage.current_stage} />
-            <StatusBadge status={baggage.transfer_status} />
           </div>
         </div>
 
         <div className="baggage-steps">
           {STAGES.map((stage, idx) => {
-            const isCurrent = baggage.current_stage === stage;
-            const isDone = currentIdx > idx;
-            const cls =
-              baggage.current_stage === 'EXCEPTION' && idx === currentIdx
-                ? 'exception'
-                : isCurrent
-                  ? 'current'
-                  : isDone
-                    ? 'done'
-                    : '';
+            const isCurrent = !isException && normalizedStage === stage;
+            const isDone = !isException && currentIdx > idx;
+            const cls = isCurrent ? 'current' : isDone ? 'done' : '';
             return (
               <div key={stage} className={`baggage-step ${cls}`}>
                 <div>{stage.replaceAll('_', ' ')}</div>
@@ -87,17 +86,17 @@ export const BaggageTrackerPage: React.FC<{
           })}
         </div>
 
-        {baggage.current_stage === 'EXCEPTION' && (
+        {isException && (
           <div className="alert-banner alert-red" style={{ marginBottom: 0 }}>
-            Baggage exception flagged by Ground Operations. Check the scan log below for recovery
-            routing details.
+            Baggage status flagged as {baggage.current_stage.replaceAll('_', ' ')} by Airline
+            Operations. Review the latest scan location below or contact the Baggage Desk.
           </div>
         )}
       </div>
 
       <div className="card">
         <h3 style={{ margin: '0 0 14px', fontSize: '16px' }}>
-          MongoDB Baggage Scan Event Timeline ({baggage.events.length})
+          Baggage Scan Event Timeline ({baggage.events.length})
         </h3>
         <div className="table-wrap">
           <table>
@@ -118,7 +117,14 @@ export const BaggageTrackerPage: React.FC<{
                   <td>
                     <StatusBadge status={ev.stage} />
                   </td>
-                  <td>{ev.location}</td>
+                  <td>
+                    {ev.location}
+                    {(ev.airport_code || ev.terminal) && (
+                      <div style={{ fontSize: '11px', color: 'var(--slate-500)' }}>
+                        {[ev.airport_code, ev.terminal].filter(Boolean).join(' • ')}
+                      </div>
+                    )}
+                  </td>
                   <td>
                     <strong>{ev.flight_number}</strong>
                     {ev.transfer_flight_number ? ` → ${ev.transfer_flight_number}` : ''}

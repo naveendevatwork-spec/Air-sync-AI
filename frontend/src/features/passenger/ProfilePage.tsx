@@ -35,7 +35,7 @@ export const ProfilePage: React.FC<{
       const tok = getStoredToken();
       if (tok) saveAuth(tok, updated);
       onUserUpdated(updated);
-      setMsg('Passenger profile & travel preferences updated in Supabase PostgreSQL.');
+      setMsg('Passenger profile & travel preferences updated.');
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Unable to save profile.');
     } finally {

@@ -17,6 +17,8 @@ class RecoveryAgentState(TypedDict, total=False):
     # Retrieved authoritative data & conversational context
     intent: str
     intents: list[str]
+    is_hypothetical: bool
+    conversation_history: list[dict[str, str]]
     prior_intent: str | None
     prior_flight_status: dict[str, Any] | None
     prior_passenger_context: dict[str, Any] | None

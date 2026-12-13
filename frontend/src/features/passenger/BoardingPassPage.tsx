@@ -1,6 +1,6 @@
 import React from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { AlertCircle, Plane } from 'lucide-react';
+import { Plane } from 'lucide-react';
 import { formatDateTime, formatTime } from '../../utils/format';
 import type { BookingDetail } from '../../types';
 
@@ -13,13 +13,6 @@ export const BoardingPassPage: React.FC<{ booking: BookingDetail | null }> = ({ 
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', maxWidth: '820px' }}>
-      <div className="alert-banner alert-sky" style={{ marginBottom: 0 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <AlertCircle size={18} />
-          <span>{bp.simulation_notice}</span>
-        </div>
-      </div>
-
       <div className="boarding-pass">
         <div className="boarding-pass-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>

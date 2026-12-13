@@ -117,14 +117,19 @@ class FlightOut(BaseModel):
     boarding_status: str = "NOT_STARTED"
     delay_minutes: int
     disruption_reason: str | None = None
-    terminal: str
-    gate: str
-    aircraft_type: str
+    terminal: str | None = None
+    gate: str | None = None
+    aircraft_type: str | None = None
     stops: int
     base_fare: float
     total_seats: int
     available_seats: int
+    duration_minutes: int | None = None
     data_source: str = "SYNTHETIC_DB"
+    source_type: str = "STAFF_CREATED"
+    source_label: str = "Staff Created Simulation"
+    fare_source: str = "SIMULATED_FARE"
+    fare_source_label: str = "Simulated Fare"
     is_live_external: bool = False
 
 
@@ -259,7 +264,7 @@ class BoardingPassOut(BaseModel):
     qr_payload: str
     is_active: bool
     issued_at: datetime
-    simulation_notice: str = "Simulated Hackathon Boarding Pass — Not valid for airport security"
+    simulation_notice: str = ""
 
 
 class RebookingHistoryOut(BaseModel):
@@ -338,6 +343,8 @@ class BookingDetailOut(BaseModel):
     baggage_tag: str
     legacy_record_locator: str
     fare_paid: float
+    booked_flight_source: str = "STAFF_CREATED"
+    booked_fare_source: str = "SIMULATED_FARE"
     active_flight: FlightOut
     connecting_flight: FlightOut | None = None
     boarding_pass: BoardingPassOut | None = None
@@ -360,6 +367,8 @@ class BaggageScanEventOut(BaseModel):
     flight_number: str
     stage: str
     location: str
+    airport_code: str | None = None
+    terminal: str | None = None
     scanner_id: str
     notes: str
     timestamp: str
@@ -385,16 +394,24 @@ class BaggageRecordOut(BaseModel):
 class BaggageScanCreateRequest(BaseModel):
     baggage_tag: str
     stage: Literal[
+        "NOT_RECEIVED",
         "CHECKED_IN",
         "SECURITY_SCREENING",
         "LOADED",
         "IN_TRANSIT",
         "TRANSFER",
         "ARRIVED",
+        "AVAILABLE_FOR_COLLECTION",
         "CAROUSEL",
+        "DELAYED",
+        "MISROUTED",
+        "MISSING",
         "EXCEPTION",
     ]
-    location: str
+    location: str = ""
+    airport_code: str | None = None
+    terminal: str | None = None
+    timestamp: str | None = None
     flight_number: str | None = None
     transfer_flight_number: str | None = None
     notes: str = ""

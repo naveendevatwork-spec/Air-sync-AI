@@ -1,9 +1,10 @@
-"""Switchable LLM provider abstraction with error classification, failover & live token streaming."""
+"""Switchable LLM provider abstraction with OpenRouter quota circuit breaker, caching & Gemini failover."""
 
 from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -71,12 +72,37 @@ def _classify_exception(exc: Exception) -> tuple[str, int | None, str]:
     return "provider_error", None, "LLM upstream failure"
 
 
+def _compute_429_cooldown(retry_after_hdr: str | None, error_body: str) -> float:
+    if retry_after_hdr and retry_after_hdr.strip().isdigit():
+        return max(30.0, float(retry_after_hdr.strip()))
+    low = error_body.lower()
+    if "free-models-per-day" in low or "daily" in low:
+        return 900.0
+    return 60.0
+
+
 class LLMProviderManager:
-    """Initializes and streams from the configured chat model with failover & pooling."""
+    """Initializes and streams from the configured chat model with quota protection & failover."""
 
     def __init__(self) -> None:
         self._http: httpx.Client | None = None
         self._google_clients: dict[str, Any] = {}
+        self._quota_lock = threading.Lock()
+        self._openrouter_requests: int = 0
+        self._secondary_failovers: int = 0
+        self._openrouter_cooldown_until: float = 0.0
+        self._last_rate_limit_reason: str | None = None
+        self._response_cache_hits: int = 0
+        self._approx_input_tokens: int = 0
+        self._approx_output_tokens: int = 0
+
+    def _http_client(self, timeout: float) -> httpx.Client:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.Client(
+                timeout=timeout,
+                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            )
+        return self._http
 
     def _google_client(self, api_key: str) -> Any:
         client = self._google_clients.get(api_key)
@@ -87,13 +113,55 @@ class LLMProviderManager:
             self._google_clients[api_key] = client
         return client
 
-    def _http_client(self, timeout: float) -> httpx.Client:
-        if self._http is None or self._http.is_closed:
-            self._http = httpx.Client(
-                timeout=timeout,
-                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+    def _openrouter_cooldown_remaining(self) -> float:
+        with self._quota_lock:
+            return max(0.0, self._openrouter_cooldown_until - time.time())
+
+    def _trip_openrouter_circuit(self, seconds: float, reason: str) -> None:
+        with self._quota_lock:
+            self._openrouter_cooldown_until = max(
+                self._openrouter_cooldown_until, time.time() + seconds
             )
-        return self._http
+            self._last_rate_limit_reason = reason
+
+    def reset_quota_state(self) -> None:
+        with self._quota_lock:
+            self._openrouter_requests = 0
+            self._secondary_failovers = 0
+            self._openrouter_cooldown_until = 0.0
+            self._last_rate_limit_reason = None
+            self._response_cache_hits = 0
+            self._approx_input_tokens = 0
+            self._approx_output_tokens = 0
+
+    def record_telemetry(
+        self,
+        *,
+        cache_hit: bool = False,
+        input_chars: int = 0,
+        output_chars: int = 0,
+    ) -> None:
+        with self._quota_lock:
+            if cache_hit:
+                self._response_cache_hits += 1
+            if input_chars > 0:
+                self._approx_input_tokens += max(1, input_chars // 4)
+            if output_chars > 0:
+                self._approx_output_tokens += max(1, output_chars // 4)
+
+    def get_quota_metrics(self) -> dict[str, Any]:
+        rem = int(self._openrouter_cooldown_remaining())
+        with self._quota_lock:
+            return {
+                "openrouter_chat_requests": self._openrouter_requests,
+                "secondary_failovers": self._secondary_failovers,
+                "response_cache_hits": self._response_cache_hits,
+                "approx_input_tokens": self._approx_input_tokens,
+                "approx_output_tokens": self._approx_output_tokens,
+                "openrouter_circuit_open": rem > 0,
+                "cooldown_remaining_seconds": rem,
+                "last_rate_limit_reason": self._last_rate_limit_reason,
+            }
 
     def get_config(self) -> LLMConfig:
         return load_llm_config()
@@ -115,12 +183,14 @@ class LLMProviderManager:
                     api_key=cfg.api_key,
                     base_url=cfg.base_url,
                     timeout=cfg.timeout_seconds,
-                    max_retries=cfg.max_retries,
+                    # Do not allow OpenAI SDK to burn extra daily free quota retrying HTTP 429
+                    max_retries=0,
                     temperature=cfg.temperature,
                     extra_body=extra_body or None,
                     default_headers={
                         "HTTP-Referer": "https://airsync.local",
                         "X-Title": "Air sync AI",
+                        "X-OpenRouter-Cache": "true",
                     },
                 )
             elif cfg.provider == "google":
@@ -160,6 +230,17 @@ class LLMProviderManager:
     def _open_openrouter_stream(
         self, cfg: LLMConfig, system_prompt: str, user_prompt: str
     ) -> Iterator[str]:
+        rem = self._openrouter_cooldown_remaining()
+        if rem > 0:
+            raise LLMUpstreamError(
+                provider=cfg.provider,
+                model=cfg.model,
+                category="rate_limit_exceeded",
+                http_status=429,
+                duration_ms=0,
+                message=f"OpenRouter daily quota cooldown active ({int(rem)}s remaining)",
+            )
+
         t0 = time.perf_counter()
         url = f"{(cfg.base_url or 'https://openrouter.ai/api/v1').rstrip('/')}/chat/completions"
         headers = {
@@ -167,6 +248,7 @@ class LLMProviderManager:
             "Content-Type": "application/json",
             "HTTP-Referer": "https://airsync.local",
             "X-Title": "Air sync AI",
+            "X-OpenRouter-Cache": "true",
         }
         payload: dict[str, Any] = {
             "model": cfg.model,
@@ -179,6 +261,9 @@ class LLMProviderManager:
         }
         if "nemotron" in cfg.model.lower():
             payload["reasoning"] = {"enabled": False}
+
+        with self._quota_lock:
+            self._openrouter_requests += 1
 
         client = self._http_client(cfg.timeout_seconds)
         ctx = client.stream("POST", url, headers=headers, json=payload)
@@ -207,6 +292,7 @@ class LLMProviderManager:
         if resp.status_code >= 400:
             dur = int((time.perf_counter() - t0) * 1000)
             err_excerpt = ""
+            retry_after_hdr = resp.headers.get("Retry-After")
             try:
                 raw_err = resp.read().decode("utf-8", errors="ignore")
                 err_excerpt = raw_err[:240]
@@ -216,6 +302,11 @@ class LLMProviderManager:
                 ctx.__exit__(None, None, None)
 
             cat, msg = _classify_http_status(resp.status_code)
+            if resp.status_code == 429:
+                cooldown = _compute_429_cooldown(retry_after_hdr, err_excerpt)
+                self._trip_openrouter_circuit(cooldown, msg)
+                msg = f"LLM rate limit exceeded (HTTP 429, cooldown {int(cooldown)}s)"
+
             logger.warning(
                 "LLM upstream HTTP error: provider=%s model=%s status=%d category=%s duration_ms=%d detail=%s",
                 cfg.provider,
@@ -321,7 +412,7 @@ class LLMProviderManager:
     def stream_chat_tokens(
         self, *, system_prompt: str, user_prompt: str
     ) -> tuple[Iterator[str] | None, LLMConfig]:
-        """Return a live streaming token iterator, automatically failing over from OpenRouter to Gemini if needed."""
+        """Single chat completion stream with OpenRouter 429 circuit breaker & Gemini failover."""
         cfg = self.get_config()
         if not cfg.is_configured:
             return None, cfg
@@ -331,20 +422,20 @@ class LLMProviderManager:
             return it, cfg
         except LLMUpstreamError as primary_err:
             secondary = load_secondary_google_config()
-            if secondary is None or primary_err.category == "authentication_error" and secondary.provider == cfg.provider:
+            if secondary is None:
                 raise
-            if secondary is not None:
-                logger.warning(
-                    "Primary LLM %s/%s failed (%s); failing over to %s/%s.",
-                    cfg.provider,
-                    cfg.model,
-                    primary_err.category,
-                    secondary.provider,
-                    secondary.model,
-                )
-                it = self._stream_for_config(secondary, system_prompt, user_prompt)
-                return it, secondary
-            raise
+            with self._quota_lock:
+                self._secondary_failovers += 1
+            logger.warning(
+                "Primary LLM %s/%s skipped/failed (%s); failing over to %s/%s.",
+                cfg.provider,
+                cfg.model,
+                primary_err.category,
+                secondary.provider,
+                secondary.model,
+            )
+            it = self._stream_for_config(secondary, system_prompt, user_prompt)
+            return it, secondary
 
     def invoke_chat(
         self,
@@ -354,7 +445,7 @@ class LLMProviderManager:
         primary_llm: Any = None,
         primary_cfg: LLMConfig | None = None,
     ) -> tuple[str, LLMConfig]:
-        """Non-streaming chat invocation with classification, duration logging, and Gemini failover."""
+        """Single non-streaming chat invocation with circuit breaker, 429 classification & failover."""
         from langchain_core.messages import HumanMessage, SystemMessage
 
         cfg = primary_cfg or self.get_config()
@@ -371,6 +462,59 @@ class LLMProviderManager:
                 message=cfg.configuration_issue or "LLM not configured",
             )
 
+        def _call_secondary(reason_cat: str) -> tuple[str, LLMConfig]:
+            secondary = load_secondary_google_config()
+            if secondary is not None:
+                sec_llm, sec_cfg = self.build_chat_model_for(secondary)
+                if sec_llm is not None:
+                    with self._quota_lock:
+                        self._secondary_failovers += 1
+                    logger.warning(
+                        "Failing over non-streaming invocation from %s/%s (%s) to %s/%s.",
+                        cfg.provider,
+                        cfg.model,
+                        reason_cat,
+                        sec_cfg.provider,
+                        sec_cfg.model,
+                    )
+                    t_sec = time.perf_counter()
+                    try:
+                        ai_msg = sec_llm.invoke(
+                            [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
+                        )
+                        text = (
+                            ai_msg.content
+                            if isinstance(ai_msg.content, str)
+                            else str(ai_msg.content)
+                        )
+                        return text.strip(), sec_cfg
+                    except Exception as sec_exc:
+                        sec_dur = int((time.perf_counter() - t_sec) * 1000)
+                        scat, scode, smsg = _classify_exception(sec_exc)
+                        raise LLMUpstreamError(
+                            provider=sec_cfg.provider,
+                            model=sec_cfg.model,
+                            category=scat,
+                            http_status=scode,
+                            duration_ms=sec_dur,
+                            message=smsg,
+                        ) from sec_exc
+            raise LLMUpstreamError(
+                provider=cfg.provider,
+                model=cfg.model,
+                category=reason_cat,
+                http_status=429 if reason_cat == "rate_limit_exceeded" else None,
+                duration_ms=0,
+                message="OpenRouter quota cooldown active and no secondary provider available",
+            )
+
+        if cfg.provider == "openrouter":
+            rem = self._openrouter_cooldown_remaining()
+            if rem > 0:
+                return _call_secondary("rate_limit_exceeded")
+            with self._quota_lock:
+                self._openrouter_requests += 1
+
         t0 = time.perf_counter()
         try:
             ai_msg = llm.invoke(
@@ -381,6 +525,9 @@ class LLMProviderManager:
         except Exception as exc:
             dur = int((time.perf_counter() - t0) * 1000)
             cat, code, msg = _classify_exception(exc)
+            if cfg.provider == "openrouter" and code == 429:
+                cooldown = _compute_429_cooldown(None, str(exc))
+                self._trip_openrouter_circuit(cooldown, msg)
             logger.warning(
                 "LLM invoke failed: provider=%s model=%s category=%s status=%s duration_ms=%d err=%s",
                 cfg.provider,
@@ -392,43 +539,7 @@ class LLMProviderManager:
             )
             secondary = load_secondary_google_config()
             if secondary is not None:
-                sec_llm, sec_cfg = self.build_chat_model_for(secondary)
-                if sec_llm is not None:
-                    logger.warning(
-                        "Failing over non-streaming invocation from %s/%s (%s) to %s/%s.",
-                        cfg.provider,
-                        cfg.model,
-                        cat,
-                        sec_cfg.provider,
-                        sec_cfg.model,
-                    )
-                    t_sec = time.perf_counter()
-                    try:
-                        ai_msg = sec_llm.invoke(
-                            [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
-                        )
-                        text = ai_msg.content if isinstance(ai_msg.content, str) else str(ai_msg.content)
-                        return text.strip(), sec_cfg
-                    except Exception as sec_exc:
-                        sec_dur = int((time.perf_counter() - t_sec) * 1000)
-                        scat, scode, smsg = _classify_exception(sec_exc)
-                        logger.warning(
-                            "Secondary LLM invoke failed: provider=%s model=%s category=%s status=%s duration_ms=%d",
-                            sec_cfg.provider,
-                            sec_cfg.model,
-                            scat,
-                            scode,
-                            sec_dur,
-                        )
-                        raise LLMUpstreamError(
-                            provider=sec_cfg.provider,
-                            model=sec_cfg.model,
-                            category=scat,
-                            http_status=scode,
-                            duration_ms=sec_dur,
-                            message=smsg,
-                        ) from sec_exc
-
+                return _call_secondary(cat)
             raise LLMUpstreamError(
                 provider=cfg.provider,
                 model=cfg.model,
@@ -449,6 +560,7 @@ class LLMProviderManager:
             "secondary_model": secondary.model if secondary else None,
             "mode": "llm" if cfg.is_configured else "demo_fallback",
             "issue": cfg.configuration_issue,
+            "quota": self.get_quota_metrics(),
         }
 
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+
 from app.core.database import get_db
 from app.core.security import require_staff_airline
 from app.integrations.kafka_bus import event_bus
 from app.integrations.legacy_soap_adapter import legacy_soap_adapter
 from app.integrations.mongodb_store import BaggageStoreUnavailableError
+from app.integrations.oag_client import oag_client
 from app.integrations.redis_cache import cache_manager
 from app.models.entities import (
     AuditLog,
@@ -16,6 +19,7 @@ from app.models.entities import (
     Notification,
     PassengerProfile,
     PNRBooking,
+    RebookingHistory,
     RecoveryOffer,
     User,
     Voucher,
@@ -39,6 +43,8 @@ from app.services.flight_service import (
     list_flights,
     search_alternative_flights,
     serialize_flight,
+    sync_oag_flights_for_airline,
+    sync_oag_route_flights_for_airline,
     update_flight_details,
 )
 from app.services.recovery_service import (
@@ -57,6 +63,7 @@ from sqlalchemy.orm import Session, joinedload
 
 router = APIRouter(prefix="/ops", tags=["Airline Operations"])
 staff_only = require_staff_airline
+logger = logging.getLogger(__name__)
 
 
 def _ensure_airline_flight(db: Session, flight_ref: str, staff_user: User) -> Flight:
@@ -115,16 +122,32 @@ def get_ops_overview(
 def staff_list_flights(
     origin: str | None = None,
     destination: str | None = None,
+    date: str | None = None,
     status: str | None = None,
     q: str | None = None,
+    include_oag: bool = False,
     staff_user: User = Depends(staff_only),
     db: Session = Depends(get_db),
 ):
+    if include_oag and origin and destination and staff_user.airline:
+        try:
+            sync_oag_route_flights_for_airline(
+                db,
+                airline=staff_user.airline,
+                origin_code=origin,
+                destination_code=destination,
+                date_str=date,
+                limit=10,
+            )
+        except Exception as exc:
+            logger.warning("OAG route sync skipped: %s", exc)
+
     flights = list_flights(
         db,
         origin=origin,
         destination=destination,
         airline_id=staff_user.airline_id,
+        date_str=date,
     )
     if status:
         target = status.upper()
@@ -137,9 +160,111 @@ def staff_list_flights(
             if needle in f["flight_number"].upper()
             or needle in f["origin_code"].upper()
             or needle in f["destination_code"].upper()
-            or needle in f["gate"].upper()
+            or needle in str(f.get("gate") or "").upper()
         ]
-    return flights
+    from sqlalchemy import func
+
+    counts = dict(
+        db.query(PNRBooking.active_flight_id, func.count(PNRBooking.id))
+        .filter(
+            (PNRBooking.airline_id == staff_user.airline_id)
+            | (PNRBooking.rebooking_history.any(RebookingHistory.airline_id == staff_user.airline_id))
+        )
+        .group_by(PNRBooking.active_flight_id)
+        .all()
+    )
+    return [{**f, "booked_passengers": int(counts.get(f["id"], 0))} for f in flights]
+
+
+@router.get("/flights/external")
+def staff_list_external_oag_flights(
+    origin: str | None = None,
+    destination: str | None = None,
+    departure_date: str | None = None,
+    limit: int = 10,
+    staff_user: User = Depends(staff_only),
+    db: Session = Depends(get_db),
+):
+    from datetime import datetime, timezone
+
+    from sqlalchemy import func
+
+    dep_date = (departure_date or datetime.now(timezone.utc).strftime("%Y-%m-%d"))[:10]
+    if not oag_client.is_service_ready("flight_info"):
+        return {"enabled": False, "source": "OAG_LIVE", "flights": []}
+    try:
+        if origin and destination:
+            items = oag_client.get_flight_instances(
+                origin_code=origin.upper(),
+                destination_code=destination.upper(),
+                departure_date=dep_date,
+                limit=min(max(limit, 1), 15),
+            )
+        else:
+            items = oag_client.get_carrier_flights(
+                staff_user.airline.code,
+                departure_date=dep_date,
+                limit=min(max(limit, 1), 15),
+            )
+    except Exception:
+        items = []
+
+    db_flights = (
+        db.query(Flight)
+        .filter(Flight.airline_id == staff_user.airline_id)
+        .all()
+    )
+    by_fn = {f.flight_number: f for f in db_flights}
+    counts = dict(
+        db.query(PNRBooking.active_flight_id, func.count(PNRBooking.id))
+        .filter(PNRBooking.airline_id == staff_user.airline_id)
+        .group_by(PNRBooking.active_flight_id)
+        .all()
+    )
+
+    enriched = []
+    for item in items:
+        fn = str(item.get("flight_number") or "").upper()
+        matched = by_fn.get(fn)
+        enriched.append(
+            {
+                **item,
+                "already_synced": matched is not None,
+                "db_flight_id": matched.id if matched else None,
+                "db_status": matched.status if matched else None,
+                "booked_passengers": int(counts.get(matched.id, 0)) if matched else 0,
+            }
+        )
+    return {
+        "enabled": True,
+        "source": "OAG_FLIGHT_INFO",
+        "carrier_code": staff_user.airline.code,
+        "flights": enriched,
+    }
+
+
+@router.post("/flights/sync-oag")
+async def staff_sync_oag_flights(
+    limit: int = 10,
+    staff_user: User = Depends(staff_only),
+    db: Session = Depends(get_db),
+):
+    synced = sync_oag_flights_for_airline(
+        db,
+        airline=staff_user.airline,
+        limit=min(max(limit, 1), 15),
+    )
+    if synced:
+        await event_bus.publish(
+            topic="flight-events",
+            event_type="OAG_FLIGHTS_SYNCED",
+            payload={
+                "airline_id": staff_user.airline_id,
+                "airline_code": staff_user.airline.code,
+                "count": len(synced),
+            },
+        )
+    return {"synced_count": len(synced), "flights": synced}
 
 
 @router.post("/flights", status_code=201)
@@ -286,6 +411,18 @@ async def staff_disrupt_flight(
     await event_bus.publish(topic="flight-events", event_type=event_type, payload=data)
     for n in passenger_notifs:
         await event_bus.publish(topic="passenger-notifications", event_type="DISRUPTION_ALERT", payload=n)
+        for vtype in n.get("unlocked_vouchers") or []:
+            await event_bus.publish(
+                topic="voucher-events",
+                event_type="VOUCHER_ISSUED",
+                payload={
+                    "pnr": n["pnr"],
+                    "airline_id": n["airline_id"],
+                    "user_id": n["user_id"],
+                    "voucher_type": vtype,
+                    "auto_unlocked": True,
+                },
+            )
     return {
         **data,
         "disruption_event_id": disruption_event.id if disruption_event else None,
@@ -312,7 +449,10 @@ def staff_list_bookings(
             joinedload(PNRBooking.rebooking_history),
             joinedload(PNRBooking.recovery_offers),
         )
-        .filter(PNRBooking.airline_id == staff_user.airline_id)
+        .filter(
+            (PNRBooking.airline_id == staff_user.airline_id)
+            | (PNRBooking.rebooking_history.any(RebookingHistory.airline_id == staff_user.airline_id))
+        )
         .order_by(PNRBooking.created_at.desc())
         .all()
     )
@@ -337,6 +477,52 @@ def staff_list_bookings(
 
         elig = evaluate_voucher_eligibility(b)
         alts = search_alternative_flights(db, b, include_external=False)
+        accepted_offer = next((o for o in b.recovery_offers if o.status == "ACCEPTED"), None)
+        pending_offers = [o for o in b.recovery_offers if o.status == "PENDING"]
+        latest_rebook = b.rebooking_history[-1] if b.rebooking_history else None
+        original_flight = (
+            b.rebooking_history[0].from_flight_number
+            if b.rebooking_history
+            else b.active_flight.flight_number
+        )
+        alternative_flight = (
+            latest_rebook.to_flight_number
+            if latest_rebook
+            else (
+                accepted_offer.target_flight_number
+                if accepted_offer
+                else (pending_offers[0].target_flight_number if pending_offers else None)
+            )
+        )
+        if latest_rebook:
+            selected_option = f"Rebooked to {latest_rebook.to_flight_number} (Seat {latest_rebook.to_seat})"
+            rebooking_status = "REBOOKED"
+            stage_label = "Rebooked"
+        elif accepted_offer:
+            selected_option = f"{accepted_offer.strategy} -> {accepted_offer.target_flight_number}"
+            rebooking_status = "REBOOKING_PENDING"
+            stage_label = "Offer Accepted"
+        elif b.vouchers and b.booking_status == "DISRUPTED":
+            selected_option = f"{len(b.vouchers)} Assistance Voucher(s)"
+            rebooking_status = "PENDING"
+            stage_label = "Assistance Requested"
+        elif b.recovery_status == "DECLINED":
+            selected_option = "Refund / Alternate Handling"
+            rebooking_status = "NONE"
+            stage_label = "Refund Requested"
+        elif pending_offers:
+            selected_option = f"{len(pending_offers)} Option(s) Offered"
+            rebooking_status = "PENDING"
+            stage_label = "Recovery Options Available"
+        elif b.active_flight.status in {"DELAYED", "CANCELLED"} or b.booking_status == "DISRUPTED":
+            selected_option = "Disruption Alert Sent"
+            rebooking_status = "NONE"
+            stage_label = "Notified" if b.recovery_status != "NONE" else "Affected"
+        else:
+            selected_option = "None Required"
+            rebooking_status = "NONE"
+            stage_label = "On Schedule"
+
         rows.append(
             {
                 "booking_id": b.id,
@@ -349,7 +535,12 @@ def staff_list_bookings(
                 "loyalty_tier": b.passenger.loyalty_tier,
                 "origin_code": b.active_flight.origin_code,
                 "destination_code": b.active_flight.destination_code,
+                "original_flight": original_flight,
                 "original_or_active_flight": b.active_flight.flight_number,
+                "alternative_flight": alternative_flight,
+                "selected_recovery_option": selected_option,
+                "rebooking_status": rebooking_status,
+                "recovery_stage_label": stage_label,
                 "flight_status": b.active_flight.status,
                 "delay_minutes": b.active_flight.delay_minutes,
                 "booking_status": b.booking_status,
@@ -362,7 +553,7 @@ def staff_list_bookings(
                 "voucher_eligible": elig["eligible"],
                 "rebooking_count": len(b.rebooking_history),
                 "alternative_flights_count": len(alts),
-                "pending_offers_count": sum(1 for o in b.recovery_offers if o.status == "PENDING"),
+                "pending_offers_count": len(pending_offers),
             }
         )
     return rows
@@ -546,6 +737,9 @@ async def staff_scan_baggage(
             baggage_tag=payload.baggage_tag,
             stage=payload.stage,
             location=payload.location,
+            airport_code=payload.airport_code,
+            terminal=payload.terminal,
+            timestamp=payload.timestamp,
             flight_number=payload.flight_number,
             transfer_flight_number=payload.transfer_flight_number,
             notes=payload.notes,
@@ -571,6 +765,12 @@ async def staff_scan_baggage(
             "airline_id": staff_user.airline_id,
         },
     )
+    if res.get("notification"):
+        await event_bus.publish(
+            topic="passenger-notifications",
+            event_type="BAGGAGE_UPDATE",
+            payload=res["notification"],
+        )
     return res
 
 

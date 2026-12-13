@@ -168,18 +168,203 @@ class OAGClient:
     # ------------------------------------------------------------------
     # 1. OAG Flight Info API (GET /flight-instances?version=v2&...)
     # ------------------------------------------------------------------
+    def _parse_flight_instance(
+        self,
+        item: dict[str, Any],
+        *,
+        idx: int,
+        date_str: str,
+        default_orig: str = "",
+        default_dest: str = "",
+    ) -> dict[str, Any] | None:
+        carrier_obj = item.get("carrier") or item.get("carrierCode") or {}
+        if isinstance(carrier_obj, dict):
+            carrier = str(carrier_obj.get("iata") or carrier_obj.get("icao") or "").upper()
+        else:
+            carrier = str(carrier_obj or "").upper()
+        fnum_raw = str(item.get("flightNumber") or "").strip()
+        flight_number = f"{carrier}{fnum_raw}" if carrier and fnum_raw else fnum_raw
+        if not flight_number:
+            return None
+
+        op_flight = (item.get("codeshare") or {}).get("operatingFlight") or {}
+        op_code = str(op_flight.get("code") or "").strip().upper()
+        op_num = str(op_flight.get("serviceNumber") or "").strip()
+        operating_designator = f"{op_code}{op_num}" if op_code and op_num else flight_number
+
+        dep_obj = item.get("departure") or {}
+        arr_obj = item.get("arrival") or {}
+        orig = (
+            str((dep_obj.get("airport") or {}).get("iata") or default_orig or "").strip().upper()
+        )
+        dest = (
+            str((arr_obj.get("airport") or {}).get("iata") or default_dest or "").strip().upper()
+        )
+        if not orig or not dest or orig == dest:
+            return None
+
+        dep_dt = _combine_oag_datetime(
+            (dep_obj.get("date") or {}).get("utc") or (dep_obj.get("date") or {}).get("local"),
+            (dep_obj.get("time") or {}).get("utc") or (dep_obj.get("time") or {}).get("local"),
+        )
+        arr_dt = _combine_oag_datetime(
+            (arr_obj.get("date") or {}).get("utc") or (arr_obj.get("date") or {}).get("local"),
+            (arr_obj.get("time") or {}).get("utc") or (arr_obj.get("time") or {}).get("local"),
+        )
+        elapsed = int(item.get("elapsedTime") or 180)
+        if dep_dt >= arr_dt:
+            arr_dt = (
+                datetime.fromisoformat(dep_dt) + timedelta(minutes=max(45, elapsed))
+            ).isoformat()
+
+        ac_obj = item.get("aircraftType") or {}
+        if isinstance(ac_obj, dict):
+            aircraft = (ac_obj.get("iata") or ac_obj.get("icao") or "").strip() or None
+        else:
+            aircraft = str(ac_obj).strip() or None
+        raw_terminal = str(dep_obj.get("terminal") or "").strip() or None
+        raw_gate = str(dep_obj.get("gate") or "").strip() or None
+        stops = int(((item.get("segmentInfo") or {}).get("numberOfStops")) or 0)
+        codeshare_note = (
+            f" (operated as {operating_designator})"
+            if operating_designator and operating_designator != flight_number
+            else ""
+        )
+
+        rec = {
+            "id": f"oag:fi:{flight_number}:{orig}:{dest}:{date_str}:{idx}",
+            "flight_number": flight_number,
+            "airline_code": carrier or "OAG",
+            "airline_name": f"{carrier} (OAG Live)",
+            "origin_code": orig,
+            "origin_city": orig,
+            "destination_code": dest,
+            "destination_city": dest,
+            "scheduled_departure": dep_dt,
+            "scheduled_arrival": arr_dt,
+            "estimated_departure": dep_dt,
+            "estimated_arrival": arr_dt,
+            "status": "ON_TIME",
+            "delay_minutes": 0,
+            "disruption_reason": None,
+            "terminal": raw_terminal,
+            "gate": raw_gate,
+            "aircraft_type": aircraft,
+            "stops": stops,
+            "base_fare": 175.0,
+            "total_seats": 16,
+            "available_seats": 16,
+            "duration_minutes": max(45, elapsed),
+            "fare_difference": 0.0,
+            "suitability_score": max(65, 95 - 12 * stops),
+            "recommendation_reason": (
+                f"OAG Flight Info live {'nonstop' if stops == 0 else f'{stops}-stop'} schedule"
+                f"{codeshare_note}"
+            ),
+            "available_seat_numbers": [
+                "10A", "10C", "11A", "11C", "12A", "12C",
+                "14A", "14C", "15A", "15C", "16A", "16C",
+            ],
+            "data_source": "OAG_FLIGHT_INFO",
+            "source_type": "OAG_LIVE",
+            "source_label": "OAG Live Schedule",
+            "fare_source": "SIMULATED_FARE",
+            "fare_source_label": "Simulated Fare",
+            "is_live_external": True,
+            "is_codeshare": bool(op_code and op_code != carrier),
+        }
+        cache_manager.set_json(f"oag:offer:{rec['id']}", rec, ttl_seconds=1800)
+        return rec
+
     def get_flight_instances(
         self,
         *,
         origin_code: str,
         destination_code: str,
         departure_date: str | None = None,
-        limit: int = 8,
+        carrier_code: str | None = None,
+        limit: int = 10,
     ) -> list[dict[str, Any]]:
         orig = origin_code.strip().upper()
         dest = destination_code.strip().upper()
+        carrier = carrier_code.strip().upper() if carrier_code else None
         date_str = (departure_date or datetime.now(timezone.utc).strftime("%Y-%m-%d"))[:10]
-        cache_key = f"oag:flight-instances:{orig}:{dest}:{date_str}:{limit}"
+        cache_key = f"oag:flight-instances:{orig}:{dest}:{date_str}:{carrier or 'ALL'}:{limit}"
+
+        params: dict[str, Any] = {
+            "version": "v2",
+            "DepartureDateTime": date_str,
+            "ArrivalDateTime": date_str,
+            "DepartureAirport": orig,
+            "ArrivalAirport": dest,
+            "CodeType": "IATA,ICAO",
+            "Limit": min(max(limit, 1), 10),
+        }
+        if carrier:
+            params["CarrierCode"] = carrier
+
+        raw = self._get_json(
+            service="flight_info",
+            path="/flight-instances",
+            params=params,
+            cache_key=cache_key,
+            ttl_seconds=max(1800, get_settings().OAG_CACHE_TTL_SECONDS),
+        )
+        if not raw or not isinstance(raw.get("data"), list):
+            return []
+
+        results: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw["data"]):
+            parsed = self._parse_flight_instance(
+                item, idx=idx, date_str=date_str, default_orig=orig, default_dest=dest
+            )
+            if parsed:
+                results.append(parsed)
+        return results
+
+    def get_flight_instances_with_status(
+        self,
+        *,
+        origin_code: str,
+        destination_code: str,
+        departure_date: str | None = None,
+        carrier_code: str | None = None,
+        limit: int = 10,
+    ) -> tuple[list[dict[str, Any]], str, str | None]:
+        """Fetch OAG flight instances along with explicit availability status (never raises)."""
+        if not self.is_service_ready("flight_info"):
+            return [], "disabled", None
+        before_errors = self.errors
+        try:
+            items = self.get_flight_instances(
+                origin_code=origin_code,
+                destination_code=destination_code,
+                departure_date=departure_date,
+                carrier_code=carrier_code,
+                limit=limit,
+            )
+            if not items and self.errors > before_errors:
+                return [], "unavailable", self.last_error or "OAG flight schedules temporarily unavailable."
+            return items, "ok", None
+        except Exception as exc:
+            return [], "unavailable", f"OAG flight schedules temporarily unavailable ({type(exc).__name__})."
+
+    def get_carrier_flights(
+        self,
+        carrier_code: str,
+        *,
+        departure_date: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Fetch and cache up to 10 real OAG flights for an airline carrier."""
+        carrier = carrier_code.strip().upper()
+        date_str = (departure_date or datetime.now(timezone.utc).strftime("%Y-%m-%d"))[:10]
+        parsed_cache_key = f"oag:carrier-parsed:{carrier}:{date_str}:{limit}"
+        cached = cache_manager.get_json(parsed_cache_key)
+        if isinstance(cached, list) and cached:
+            for item in cached:
+                cache_manager.set_json(f"oag:offer:{item['id']}", item, ttl_seconds=1800)
+            return cached
 
         raw = self._get_json(
             service="flight_info",
@@ -187,100 +372,29 @@ class OAGClient:
             params={
                 "version": "v2",
                 "DepartureDateTime": date_str,
-                "ArrivalDateTime": date_str,
-                "DepartureAirport": orig,
-                "ArrivalAirport": dest,
-                "CodeType": "IATA,ICAO",
-                "Limit": limit,
+                "CarrierCode": carrier,
+                "CodeType": "IATA",
+                "Limit": min(max(limit, 1), 10),
             },
-            cache_key=cache_key,
-            ttl_seconds=get_settings().OAG_CACHE_TTL_SECONDS,
+            cache_key=f"oag:carrier-raw:{carrier}:{date_str}:{min(max(limit, 1), 10)}",
+            ttl_seconds=max(1800, get_settings().OAG_CACHE_TTL_SECONDS),
         )
-        if not raw or not isinstance(raw.get("data"), list):
-            return []
-
         results: list[dict[str, Any]] = []
-        for idx, item in enumerate(raw["data"]):
-            carrier_obj = item.get("carrier") or item.get("carrierCode") or {}
-            if isinstance(carrier_obj, dict):
-                carrier = str(carrier_obj.get("iata") or carrier_obj.get("icao") or "").upper()
-            else:
-                carrier = str(carrier_obj or "").upper()
-            fnum_raw = str(item.get("flightNumber") or "").strip()
-            flight_number = f"{carrier}{fnum_raw}" if carrier and fnum_raw else fnum_raw
+        seen_fn: set[str] = set()
+        if raw and isinstance(raw.get("data"), list):
+            parsed_all: list[dict[str, Any]] = []
+            for idx, item in enumerate(raw["data"]):
+                p = self._parse_flight_instance(item, idx=idx, date_str=date_str)
+                if p and p["flight_number"] not in seen_fn:
+                    seen_fn.add(p["flight_number"])
+                    parsed_all.append(p)
+            # Prefer non-codeshare operating flights first
+            parsed_all.sort(key=lambda r: (1 if r.get("is_codeshare") else 0, r["scheduled_departure"]))
+            results = parsed_all[:limit]
 
-            # Prefer operating flight designator when marketing flight is a codeshare
-            op_flight = (item.get("codeshare") or {}).get("operatingFlight") or {}
-            op_code = str(op_flight.get("code") or "").strip().upper()
-            op_num = str(op_flight.get("serviceNumber") or "").strip()
-            operating_designator = f"{op_code}{op_num}" if op_code and op_num else flight_number
-            if not flight_number:
-                continue
-
-            dep_obj = item.get("departure") or {}
-            arr_obj = item.get("arrival") or {}
-            dep_dt = _combine_oag_datetime(
-                (dep_obj.get("date") or {}).get("utc") or (dep_obj.get("date") or {}).get("local"),
-                (dep_obj.get("time") or {}).get("utc") or (dep_obj.get("time") or {}).get("local"),
-            )
-            arr_dt = _combine_oag_datetime(
-                (arr_obj.get("date") or {}).get("utc") or (arr_obj.get("date") or {}).get("local"),
-                (arr_obj.get("time") or {}).get("utc") or (arr_obj.get("time") or {}).get("local"),
-            )
-            elapsed = int(item.get("elapsedTime") or 180)
-            if dep_dt >= arr_dt:
-                arr_dt = (
-                    datetime.fromisoformat(dep_dt) + timedelta(minutes=max(45, elapsed))
-                ).isoformat()
-
-            ac_obj = item.get("aircraftType") or {}
-            aircraft = (
-                ac_obj.get("iata") or ac_obj.get("icao")
-                if isinstance(ac_obj, dict)
-                else str(ac_obj or "Commercial Jet")
-            )
-            stops = int(((item.get("segmentInfo") or {}).get("numberOfStops")) or 0)
-            codeshare_note = (
-                f" (operated as {operating_designator})"
-                if operating_designator and operating_designator != flight_number
-                else ""
-            )
-
-            results.append(
-                {
-                    "id": f"oag:fi:{flight_number}:{orig}:{dest}:{date_str}:{idx}",
-                    "flight_number": flight_number,
-                    "airline_code": carrier or "OAG",
-                    "airline_name": f"{carrier} (OAG Live)",
-                    "origin_code": orig,
-                    "origin_city": orig,
-                    "destination_code": dest,
-                    "destination_city": dest,
-                    "scheduled_departure": dep_dt,
-                    "scheduled_arrival": arr_dt,
-                    "estimated_departure": dep_dt,
-                    "estimated_arrival": arr_dt,
-                    "status": "ON_TIME",
-                    "delay_minutes": 0,
-                    "disruption_reason": None,
-                    "terminal": str(dep_obj.get("terminal") or "T1"),
-                    "gate": "TBD",
-                    "aircraft_type": str(aircraft or "Commercial Jet"),
-                    "stops": stops,
-                    "base_fare": 175.0,
-                    "total_seats": 10,
-                    "available_seats": 10,
-                    "duration_minutes": max(45, elapsed),
-                    "fare_difference": 0.0,
-                    "suitability_score": max(65, 95 - 12 * stops),
-                    "recommendation_reason": (
-                        f"OAG Flight Info live {'nonstop' if stops == 0 else f'{stops}-stop'} schedule"
-                        f"{codeshare_note}"
-                    ),
-                    "available_seat_numbers": ["12A", "12C", "14A", "14C", "15D"],
-                    "data_source": "OAG_FLIGHT_INFO",
-                    "is_live_external": True,
-                }
+        if results:
+            cache_manager.set_json(
+                parsed_cache_key, results, ttl_seconds=max(1800, get_settings().OAG_CACHE_TTL_SECONDS)
             )
         return results
 

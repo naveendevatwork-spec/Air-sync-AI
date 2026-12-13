@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import re
+import threading
 from typing import Any
 
 from app.agent.embeddings import EmbeddingProviderError, embedding_client
+from app.integrations.redis_cache import cache_manager
 from app.models.entities import (
     Airline,
     AirlinePolicyChunk,
@@ -17,6 +20,32 @@ from app.models.entities import (
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
+
+_RAG_STATS_LOCK = threading.Lock()
+_RAG_STATS = {"retrievals": 0, "cache_hits": 0, "lexical_fallbacks": 0}
+
+
+def get_rag_stats() -> dict[str, int]:
+    with _RAG_STATS_LOCK:
+        return dict(_RAG_STATS)
+
+
+def _infer_policy_categories(query: str) -> set[str]:
+    low = query.lower()
+    cats: set[str] = set()
+    if any(w in low for w in ("cancel", "cancelled", "canceled", "cancellation")):
+        cats.add("CANCELLATION")
+    if any(w in low for w in ("delay", "delayed", "late")):
+        cats.add("DELAY")
+    if any(w in low for w in ("refund", "money back", "reimburse")):
+        cats.add("REFUND")
+    if any(w in low for w in ("rebook", "reroute", "alternate", "alternative")):
+        cats.add("REBOOKING")
+    if any(w in low for w in ("meal", "hotel", "lounge", "voucher", "benefit", "benifit")):
+        cats.add("VOUCHER_BENEFITS")
+    if any(w in low for w in ("bag", "baggage", "luggage", "missing", "lost")):
+        cats.add("BAGGAGE")
+    return cats
 
 POLICY_ENTITLEMENT_KEYWORDS = (
     "policy",
@@ -49,6 +78,10 @@ POLICY_ENTITLEMENT_KEYWORDS = (
     "missed",
     "connection",
     "rights",
+    "benifit",
+    "benifits",
+    "cancelation",
+    "perks",
 )
 
 GENERAL_TRAVEL_HINTS = (
@@ -223,11 +256,14 @@ def _search_chunks_in_db(
         return results
 
     # Fallback python cosine ranking (SQLite dev/test only)
+    cat_hints = _infer_policy_categories("")
     rows_raw = q.all()
     scored: list[tuple[float, AirlinePolicyChunk, AirlinePolicyDocument]] = []
     for chunk, doc in rows_raw:
         emb = chunk.embedding if isinstance(chunk.embedding, list) else []
         sim = _cosine_sim(query_vec, emb) if emb else 0.0
+        if chunk.policy_category in cat_hints:
+            sim += 0.03
         scored.append((sim, chunk, doc))
     scored.sort(key=lambda item: item[0], reverse=True)
     return [
@@ -279,14 +315,19 @@ def _search_chunks_lexical(
     if not rows:
         return []
 
+    cat_hints = _infer_policy_categories(query)
     tokens = set(re.findall(r"[a-z]{3,}", query.lower()))
     synonyms = {
         "benefit": {"meal", "hotel", "lounge", "compensation", "refund", "voucher", "assistance"},
         "benefits": {"meal", "hotel", "lounge", "compensation", "refund", "voucher", "assistance"},
+        "benifit": {"meal", "hotel", "lounge", "compensation", "refund", "voucher", "assistance"},
+        "benifits": {"meal", "hotel", "lounge", "compensation", "refund", "voucher", "assistance"},
         "delayed": {"delay", "disruption", "alternate", "hotel", "meal", "refund", "rebook"},
         "delay": {"delayed", "disruption", "alternate", "hotel", "meal", "refund"},
         "cancel": {"cancellation", "refund", "rebook", "alternate"},
+        "cancels": {"cancellation", "refund", "rebook", "alternate"},
         "cancelled": {"cancellation", "refund", "rebook", "alternate"},
+        "baggage": {"bag", "luggage", "missing", "delayed", "delivery", "compensation", "pir"},
     }
     expanded = set(tokens)
     for tok in tokens:
@@ -296,7 +337,7 @@ def _search_chunks_lexical(
     for chunk, doc in rows:
         hay_head = (chunk.section_heading or "").lower()
         hay_body = (chunk.chunk_text or "").lower()
-        score = 0.0
+        score = 1.5 if chunk.policy_category in cat_hints else 0.0
         for kw in expanded:
             if kw in hay_head:
                 score += 2.5
@@ -324,6 +365,28 @@ def _search_chunks_lexical(
     ]
 
 
+def _active_policy_fingerprint(
+    db: Session, target_codes: list[str], include_regulatory: bool
+) -> str:
+    q = db.query(
+        AirlinePolicyDocument.airline_code,
+        AirlinePolicyDocument.id,
+        AirlinePolicyDocument.version,
+    ).filter(
+        AirlinePolicyDocument.is_active.is_(True),
+        AirlinePolicyDocument.lifecycle_status == "ACTIVE",
+        AirlinePolicyDocument.processing_status == "COMPLETED",
+    )
+    rows = q.all()
+    relevant = sorted(
+        f"{ac}:{did}:v{ver}"
+        for ac, did, ver in rows
+        if (ac in target_codes) or (include_regulatory and ac == "DGCA")
+    )
+    raw = "|".join(relevant) or "none"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
 def retrieve_policy_context(
     db: Session,
     *,
@@ -332,7 +395,7 @@ def retrieve_policy_context(
     intent: str,
     top_k_per_airline: int = 4,
 ) -> dict[str, Any]:
-    """Perform airline-isolated pgvector retrieval + regulatory lookup based on query scope."""
+    """Perform airline-isolated pgvector retrieval + policy cache + lexical fallback."""
     plan = classify_rag_query(
         db,
         message=query,
@@ -353,11 +416,27 @@ def retrieve_policy_context(
             "retrieval_error": None,
         }
 
+    with _RAG_STATS_LOCK:
+        _RAG_STATS["retrievals"] += 1
+
+    # Tenant & version-isolated cache check avoids repeated embedding calls on similar policy queries
+    fingerprint = _active_policy_fingerprint(db, target_codes, bool(plan["include_regulatory"]))
+    q_norm = " ".join(query.strip().lower().split())
+    cache_raw = f"{fingerprint}:{scope_mode}:{','.join(target_codes)}:{q_norm}"
+    cache_key = f"rag:ctx:{hashlib.sha256(cache_raw.encode()).hexdigest()[:24]}"
+    cached_res = cache_manager.get_json(cache_key)
+    if isinstance(cached_res, dict) and "airline_chunks" in cached_res:
+        with _RAG_STATS_LOCK:
+            _RAG_STATS["cache_hits"] += 1
+        return cached_res
+
     retrieval_warning: str | None = None
     query_vec: list[float] | None = None
     try:
         query_vec = embedding_client.embed_query(query)
     except EmbeddingProviderError as exc:
+        with _RAG_STATS_LOCK:
+            _RAG_STATS["lexical_fallbacks"] += 1
         logger.warning(
             "Embedding provider unavailable (%s); falling back to tenant-isolated PostgreSQL lexical search.",
             exc,
@@ -436,7 +515,7 @@ def retrieve_policy_context(
     )
     policy_verified = len(primary_hits) > 0
 
-    return {
+    result_payload = {
         "knowledge_scope": scope_mode,
         "target_airline_codes": target_codes,
         "policy_verified": policy_verified,
@@ -445,6 +524,9 @@ def retrieve_policy_context(
         "policy_sources": citations,
         "retrieval_error": retrieval_warning,
     }
+    if policy_verified or regulatory_chunks:
+        cache_manager.set_json(cache_key, result_payload, ttl_seconds=300)
+    return result_payload
 
 
 def record_rag_audit_log(

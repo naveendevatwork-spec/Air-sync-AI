@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { AlertCircle, Building2, Shield } from 'lucide-react';
 import { api, saveAuth } from '../../services/api';
+import { getPortalUrl } from '../../portals/portalConfig';
 import type { Airline, UserSummary } from '../../types';
 
 interface Props {
@@ -189,9 +190,12 @@ export const StaffAuthPage: React.FC<Props> = ({ onAuthenticated }) => {
 
         <div style={{ marginTop: '18px', fontSize: '13px', textAlign: 'center', color: 'var(--slate-500)' }}>
           Passenger?{' '}
-          <Link to="/login" style={{ color: 'var(--sky-600)', fontWeight: 600, textDecoration: 'none' }}>
-            Go to Passenger Travel App →
-          </Link>
+          <a
+            href={getPortalUrl('passenger')}
+            style={{ color: 'var(--sky-600)', fontWeight: 600, textDecoration: 'none' }}
+          >
+            Go to Passenger Travel Portal →
+          </a>
         </div>
       </div>
     </div>

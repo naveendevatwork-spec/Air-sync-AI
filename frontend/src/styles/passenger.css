@@ -1146,7 +1146,7 @@
   padding: 0;
   max-width: none;
   margin: 0;
-  height: calc(100dvh - 59px);
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1167,11 +1167,78 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px 16px;
-  padding: 12px 24px;
-  background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(8px);
+  padding: 16px 28px;
+  background: #ffffff;
   border-bottom: 1px solid var(--pax-border);
   flex-shrink: 0;
+}
+
+.assist-hero-header-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.assist-hero-title-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.assist-hero-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.assist-brand-navy {
+  color: #0b1e3d;
+}
+
+.assist-brand-gradient {
+  background: linear-gradient(90deg, #1d4ed8 0%, #5b21b6 65%, #7c3aed 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.assist-sparkle-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.assist-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: #f3e8ff;
+  color: #6d28d9;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.assist-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.78);
+  flex-shrink: 0;
+}
+
+.assist-hero-subtitle {
+  margin: 0;
+  font-size: 13px;
+  color: #64748b;
+  line-height: 1.4;
 }
 
 .chat-header-left {
@@ -2011,11 +2078,15 @@
 @media (max-width: 768px) {
   .pax-content.pax-content-chat {
     padding: 0;
-    height: calc(100dvh - 55px - 60px - var(--pax-safe-bottom));
+    height: calc(100dvh - 60px - var(--pax-safe-bottom));
   }
 
   .chat-header {
-    padding: 10px 14px;
+    padding: calc(12px + var(--pax-safe-top)) 14px 12px;
+  }
+
+  .assist-hero-title {
+    font-size: 17px;
   }
 
   .chat-scroll-area {

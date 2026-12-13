@@ -1,8 +1,6 @@
 import React, { useState } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import {
-  Activity,
-  AlertTriangle,
   Bell,
   Briefcase,
   Building2,
@@ -17,8 +15,6 @@ import {
   QrCode,
   RefreshCw,
   Search,
-  Settings,
-  Ticket,
   User,
   Users,
   Wifi,
@@ -64,14 +60,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   const opsLinks = [
     { to: '/ops', label: 'Overview', icon: LayoutDashboard, end: true },
     { to: '/ops/flights', label: 'Flight Management', icon: PlaneTakeoff },
-    { to: '/ops/bookings', label: 'Passengers & Bookings', icon: Users },
-    { to: '/ops/disruptions', label: 'Disruption Management', icon: AlertTriangle },
-    { to: '/ops/recovery', label: 'Rebooking & Recovery', icon: RefreshCw },
+    { to: '/ops/passengers', label: 'Passengers & Recovery', icon: Users },
     { to: '/ops/baggage', label: 'Baggage Operations', icon: Luggage },
-    { to: '/ops/vouchers', label: 'Voucher Management', icon: Ticket },
     { to: '/ops/policies', label: 'Company Policies', icon: FileText },
-    { to: '/ops/notifications', label: 'Notifications & Ops', icon: Activity },
-    { to: '/ops/settings', label: 'Airline Settings', icon: Settings },
   ];
 
   const links = user.role === 'staff' ? opsLinks : passengerLinks;
@@ -161,12 +152,12 @@ export const AppShell: React.FC<AppShellProps> = ({
             <div>
               <div style={{ fontWeight: 700, fontSize: '15px', color: 'var(--navy-900)' }}>
                 {user.role === 'staff'
-                  ? `${user.airline_name || 'Airline'} Operations Control Center`
+                  ? `${user.airline_name || 'Airline'} Operations`
                   : 'Passenger Self-Service Travel & Recovery'}
               </div>
               <div style={{ fontSize: '12px', color: 'var(--slate-500)' }}>
                 {user.role === 'staff' && user.airline_name
-                  ? `Signed in as ${user.airline_name} (${user.airline_code}) Company Staff`
+                  ? 'Flight Disruption Recovery, Rebooking & Baggage Control'
                   : 'Intelligent Multi-Airline Disruption Recovery Platform'}
               </div>
             </div>

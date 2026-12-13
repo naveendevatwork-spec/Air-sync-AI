@@ -27,44 +27,52 @@ def evaluate_voucher_eligibility(booking: PNRBooking) -> dict[str, Any]:
     status = flight.status
     tier = booking.passenger.loyalty_tier if booking.passenger else "Silver"
 
-    was_disrupted = booking.booking_status in {"DISRUPTED", "REBOOKED"} or bool(
-        booking.rebooking_history
-    )
+    is_currently_disrupted = status in {"DELAYED", "CANCELLED"} or booking.booking_status == "DISRUPTED"
+    was_disrupted = is_currently_disrupted or bool(booking.rebooking_history)
 
     eligible_types: list[str] = []
     meal_amt = 0.0
     hotel_amt = 0.0
     lounge_ok = False
 
-    if status == "CANCELLED" or delay >= max(hotel_threshold, 240):
+    if not was_disrupted:
+        reason = (
+            "Your flight is operating normally. Recovery and QR-code food & hotel "
+            "vouchers unlock automatically when your flight is delayed or cancelled."
+        )
+    elif status == "CANCELLED" or delay >= max(hotel_threshold, 240):
         eligible_types = ["MEAL", "HOTEL", "LOUNGE"]
         meal_amt = 1000.0
         hotel_amt = 4500.0
         lounge_ok = True
         reason = (
-            f"Severe disruption (cancelled or >= {hotel_threshold} min delay): "
-            "Meal, Hotel, and Lounge authorized."
+            "Severe disruption (cancelled or extended delay): QR-code Food, Hotel, "
+            "and Lounge vouchers unlocked."
         )
-    elif delay >= meal_threshold or was_disrupted:
+    elif delay >= 120 or delay >= hotel_threshold or (booking.rebooking_history and booking.booking_status == "REBOOKED"):
+        eligible_types = ["MEAL", "HOTEL", "LOUNGE"]
+        meal_amt = 600.0
+        hotel_amt = 3500.0
+        lounge_ok = True
+        reason = (
+            "Disruption recovery compensation authorized (QR-code Food, Hotel & Lounge)."
+            if delay < 120
+            else f"Delay crossed 2 hours ({delay} min): QR-code Food & Hotel vouchers automatically unlocked."
+        )
+    elif delay >= meal_threshold:
         eligible_types = ["MEAL"]
         meal_amt = 600.0
-        if tier in {"Gold", "Platinum"} or delay >= 150 or was_disrupted:
+        if tier in {"Gold", "Platinum"}:
             eligible_types.append("LOUNGE")
             lounge_ok = True
-        if delay >= hotel_threshold or was_disrupted:
-            eligible_types.append("HOTEL")
-            hotel_amt = 3500.0
         reason = (
-            "Disruption recovery compensation authorized (Meal, Hotel & Lounge)."
-            if was_disrupted and delay < meal_threshold
-            else f"Disruption of {delay} min meets airline policy (>={meal_threshold}m) for Meal"
-            + (", Hotel" if hotel_amt > 0 else "")
-            + (", and Lounge access." if lounge_ok else " voucher.")
+            f"Delay of {delay} min meets airline policy (>={meal_threshold}m) for Food voucher. "
+            "Hotel voucher unlocks automatically once delay crosses 120 minutes."
         )
     else:
         reason = (
-            f"Flight delay under {meal_threshold} minutes; "
-            "disruption vouchers not yet triggered by airline policy."
+            f"Delay is {delay} min (under {meal_threshold} min meal threshold). "
+            "QR-code Food & Hotel vouchers unlock automatically when delay crosses 2 hours."
         )
 
     return {
@@ -106,8 +114,11 @@ def issue_voucher_for_booking(
     *,
     booking: PNRBooking,
     voucher_type: str,
-    actor: User,
+    actor: User | None = None,
+    actor_id: str | None = None,
+    actor_role: str | None = None,
     reason: str | None = None,
+    commit: bool = True,
 ) -> Voucher:
     vtype = voucher_type.upper()
     elig = evaluate_voucher_eligibility(booking)
@@ -169,8 +180,8 @@ def issue_voucher_for_booking(
     db.add(voucher)
     db.add(
         AuditLog(
-            actor_id=actor.id,
-            actor_role=actor.role,
+            actor_id=actor.id if actor else actor_id,
+            actor_role=actor.role if actor else (actor_role or "staff"),
             airline_id=booking.airline_id,
             action="VOUCHER_ISSUED",
             resource_type="voucher",
@@ -178,9 +189,56 @@ def issue_voucher_for_booking(
             details=f"pnr={booking.pnr}, type={vtype}, amount={amount_map[vtype]} INR",
         )
     )
-    db.commit()
-    db.refresh(voucher)
+    if commit:
+        db.commit()
+        db.refresh(voucher)
+    else:
+        db.flush()
     return voucher
+
+
+def auto_unlock_disruption_vouchers(
+    db: Session,
+    *,
+    booking: PNRBooking,
+    actor_id: str | None = None,
+    actor_role: str | None = None,
+) -> list[Voucher]:
+    """Automatically unlock QR-code food & hotel vouchers when delay crosses 2 hours or flight is cancelled."""
+    flight = booking.active_flight
+    if not flight:
+        return []
+    qualifies_food_hotel = flight.status == "CANCELLED" or (
+        flight.status == "DELAYED" and flight.delay_minutes >= 120
+    )
+    if not qualifies_food_hotel:
+        return []
+
+    unlocked: list[Voucher] = []
+    for vtype in ("MEAL", "HOTEL"):
+        already = (
+            db.query(Voucher)
+            .filter(Voucher.booking_id == booking.id, Voucher.voucher_type == vtype)
+            .first()
+        )
+        if already:
+            continue
+        reason_label = (
+            f"Auto-unlocked: {flight.flight_number} cancelled"
+            if flight.status == "CANCELLED"
+            else f"Auto-unlocked: {flight.flight_number} delayed {flight.delay_minutes} min (2h+ threshold)"
+        )
+        v = issue_voucher_for_booking(
+            db,
+            booking=booking,
+            voucher_type=vtype,
+            actor_id=actor_id,
+            actor_role=actor_role or "staff",
+            reason=reason_label,
+            commit=False,
+        )
+        unlocked.append(v)
+    return unlocked
 
 
 def redeem_voucher_by_code(

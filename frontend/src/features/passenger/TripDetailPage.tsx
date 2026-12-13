@@ -4,7 +4,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle,
-  History,
+  Lock,
   Luggage,
   Plane,
   QrCode,
@@ -18,11 +18,10 @@ import { BaggageTrackerPage } from './BaggageTrackerPage';
 import { DisruptionRecoveryPage } from './DisruptionRecoveryPage';
 import { RebookingPage } from './RebookingPage';
 import { VoucherWalletPage } from './VoucherWalletPage';
-import { TravelHistoryPage } from './TravelHistoryPage';
 import { formatDateTime, formatTime } from '../../utils/format';
 import type { BaggageRecord, BookingDetail } from '../../types';
 
-type TabKey = 'overview' | 'boarding' | 'baggage' | 'recovery' | 'history';
+type TabKey = 'overview' | 'boarding' | 'baggage' | 'recovery';
 
 interface Props {
   bookings: BookingDetail[];
@@ -52,7 +51,7 @@ export const TripDetailPage: React.FC<Props> = ({
 
   useEffect(() => {
     const t = searchParams.get('tab') as TabKey | null;
-    if (t && ['overview', 'boarding', 'baggage', 'recovery', 'history'].includes(t)) {
+    if (t && ['overview', 'boarding', 'baggage', 'recovery'].includes(t)) {
       setTab(t);
     }
   }, [searchParams]);
@@ -95,7 +94,7 @@ export const TripDetailPage: React.FC<Props> = ({
   }
 
   const f = booking.active_flight;
-  const disrupted = f.status === 'DELAYED' || f.status === 'CANCELLED';
+  const disrupted = f.status === 'DELAYED' || f.status === 'CANCELLED' || booking.booking_status === 'DISRUPTED';
 
   const switchTab = (next: TabKey) => {
     setTab(next);
@@ -203,10 +202,6 @@ export const TripDetailPage: React.FC<Props> = ({
           <RefreshCw size={14} style={{ verticalAlign: 'middle', marginRight: '5px' }} />
           Recovery & Vouchers
         </button>
-        <button type="button" className={`pax-seg-btn ${tab === 'history' ? 'active' : ''}`} onClick={() => switchTab('history')}>
-          <History size={14} style={{ verticalAlign: 'middle', marginRight: '5px' }} />
-          History
-        </button>
       </div>
 
       {tab === 'overview' && (
@@ -278,16 +273,52 @@ export const TripDetailPage: React.FC<Props> = ({
       {tab === 'baggage' && <BaggageTrackerPage baggage={baggage} error={baggageErr} />}
       {tab === 'recovery' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-          <DisruptionRecoveryPage
-            booking={booking}
-            refreshKey={refreshKey}
-            onUpdated={onUpdated}
-          />
-          <RebookingPage booking={booking} onRebooked={onUpdated} />
-          <VoucherWalletPage booking={booking} onUpdated={onUpdated} />
+          {disrupted ? (
+            <>
+              <DisruptionRecoveryPage
+                booking={booking}
+                refreshKey={refreshKey}
+                onUpdated={onUpdated}
+              />
+              <RebookingPage booking={booking} onRebooked={onUpdated} />
+              <VoucherWalletPage booking={booking} onUpdated={onUpdated} />
+            </>
+          ) : (
+            <>
+              <div className="pax-card" style={{ display: 'flex', alignItems: 'flex-start', gap: '14px' }}>
+                <div
+                  style={{
+                    width: '40px',
+                    height: '40px',
+                    borderRadius: '10px',
+                    background: '#eff6ff',
+                    color: '#1d4ed8',
+                    display: 'grid',
+                    placeItems: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <Lock size={19} />
+                </div>
+                <div>
+                  <h3 style={{ margin: '0 0 4px', fontSize: '17px', fontWeight: 800, color: 'var(--pax-navy-900)' }}>
+                    Recovery &amp; Vouchers Available Only During Delays or Cancellations
+                  </h3>
+                  <p style={{ margin: 0, fontSize: '14px', color: 'var(--pax-muted)', lineHeight: 1.55 }}>
+                    Flight <strong>{f.flight_number}</strong> ({f.origin_code} → {f.destination_code}) is
+                    currently <strong>{f.status.replace('_', ' ')}</strong>. Alternative rebooking activates if
+                    your flight is delayed or cancelled, and QR-code food &amp; hotel vouchers unlock
+                    automatically whenever a flight delay crosses 2 hours.
+                  </p>
+                </div>
+              </div>
+              {booking.vouchers.length > 0 && (
+                <VoucherWalletPage booking={booking} onUpdated={onUpdated} />
+              )}
+            </>
+          )}
         </div>
       )}
-      {tab === 'history' && <TravelHistoryPage booking={booking} baggage={baggage} />}
     </div>
   );
 };

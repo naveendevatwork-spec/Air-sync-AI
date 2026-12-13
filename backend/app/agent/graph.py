@@ -81,10 +81,10 @@ def build_recovery_graph(toolbox: AgentBackendToolbox):
         intents = set(state.get("intents") or [])
         if intents & RECOVERY_INTENTS:
             return "recovery"
-        if intents & {"AIRLINE_POLICY_QUERY", "VOUCHER_AND_ASSISTANCE_QUERY"}:
-            return "policy"
         if "BAGGAGE_STATUS_QUERY" in intents:
             return "baggage"
+        if intents & {"AIRLINE_POLICY_QUERY", "VOUCHER_AND_ASSISTANCE_QUERY"}:
+            return "policy"
         if "CONNECTION_RISK_QUERY" in intents:
             return "connection_risk"
         return "status_or_booking"
@@ -163,6 +163,7 @@ def run_agent_turn(
         "user_message": message,
         "approval_decision": approval_decision,
         "pending_action": prior.get("pending_action"),
+        "conversation_history": prior.get("conversation_history", []),
         "prior_intent": prior.get("prior_intent"),
         "prior_flight_status": prior.get("prior_flight_status"),
         "prior_passenger_context": prior.get("prior_passenger_context"),
@@ -179,11 +180,18 @@ def run_agent_turn(
     result["workflow_nodes"] = [*result.get("workflow_nodes", []), "passenger_response"]
     result["latency_ms"] = int((time.perf_counter() - t0) * 1000)
 
+    updated_history = [
+        *(prior.get("conversation_history") or []),
+        {"role": "user", "content": message[:240]},
+        {"role": "assistant", "content": (result.get("reply") or "")[:320]},
+    ][-6:]
+
     thread_store.save(
         tid,
         {
             "booking_id": result.get("booking_id") or prior.get("booking_id"),
             "pending_action": result.get("pending_action"),
+            "conversation_history": updated_history,
             "prior_intent": result.get("intent"),
             "prior_flight_status": result.get("flight_status") or prior.get("prior_flight_status"),
             "prior_passenger_context": result.get("passenger_context") or prior.get("prior_passenger_context"),

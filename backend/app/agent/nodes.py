@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
@@ -17,6 +18,7 @@ from app.agent.providers import (
 from app.agent.state import RecoveryAgentState
 from app.agent.tools import AgentBackendToolbox
 from app.integrations.mongodb_store import BaggageStoreUnavailableError
+from app.integrations.redis_cache import cache_manager
 from app.monitoring.metrics import metrics_recorder
 
 logger = logging.getLogger(__name__)
@@ -143,13 +145,41 @@ def _emit_tool_done(
     )
 
 
+_TYPO_MAP: tuple[tuple[str, str], ...] = (
+    (r"\bbenifits?\b", "benefits"),
+    (r"\bbenfits?\b", "benefits"),
+    (r"\bcancelations?\b", "cancellation"),
+    (r"\b(?:canceld|cancled|cncl)\b", "cancelled"),
+    (r"\b(?:delaid|deleyed)\b", "delayed"),
+    (r"\bcompansation\b", "compensation"),
+    (r"\bcompenstion\b", "compensation"),
+    (r"\beligble\b", "eligible"),
+    (r"\beligibilty\b", "eligibility"),
+    (r"\bvocher\b", "voucher"),
+    (r"\bvouchr\b", "voucher"),
+    (r"\bbagage\b", "baggage"),
+    (r"\blugage\b", "luggage"),
+    (r"\bpolcy\b", "policy"),
+    (r"\bpolicie\b", "policy"),
+    (r"\brebookin\b", "rebooking"),
+    (r"\brebok\b", "rebook"),
+)
+
+
+def _normalize_intent_text(raw_message: str) -> str:
+    txt = (raw_message or "").lower().strip()
+    for pat, repl in _TYPO_MAP:
+        txt = re.sub(pat, repl, txt)
+    return txt
+
+
 def _classify_intents(
     raw_message: str,
     approval_decision: bool | None,
     has_pending_action: bool,
     prior_flight_status: dict[str, Any] | None,
 ) -> tuple[str, list[str]]:
-    msg = (raw_message or "").lower().strip()
+    msg = _normalize_intent_text(raw_message)
 
     # 1. Explicit approval / rejection turns when a pending action is awaiting consent
     if has_pending_action:
@@ -162,7 +192,7 @@ def _classify_intents(
         ):
             return "DECLINE_ACTION", ["DECLINE_ACTION"]
 
-    # 2. Conversational open follow-ups grounded in prior flight context
+    # 2. Conversational open follow-ups grounded in prior flight context (short, topic-less prompts only)
     follow_up_phrases = (
         "what should i do next",
         "what should i do",
@@ -172,7 +202,32 @@ def _classify_intents(
         "how do i proceed",
         "tell me what to do",
     )
-    if any(p in msg for p in follow_up_phrases):
+    topic_terms = (
+        "bag",
+        "baggage",
+        "luggage",
+        "suitcase",
+        "refund",
+        "meal",
+        "hotel",
+        "lounge",
+        "voucher",
+        "cancel",
+        "cancelled",
+        "canceled",
+        "delay",
+        "delayed",
+        "rebook",
+        "policy",
+        "rules",
+        "gate",
+        "terminal",
+    )
+    if (
+        len(msg.split()) <= 8
+        and not any(t in msg for t in topic_terms)
+        and any(p in msg for p in follow_up_phrases)
+    ):
         pf = prior_flight_status or {}
         p_status = (pf.get("status") or "").upper()
         p_delay = int(pf.get("delay_minutes") or 0)
@@ -221,31 +276,95 @@ def _classify_intents(
     # 4. Multi-signal feature extraction
     intents: list[str] = []
 
-    is_policy_question = any(
+    has_bag_word = any(w in msg for w in ("bag", "baggage", "luggage", "suitcase", "baggage tag"))
+    is_baggage_incident = has_bag_word and any(
         w in msg
         for w in (
-            "policy",
-            "policies",
-            "rules",
-            "dgca",
-            "compare",
-            "instead of rebooking",
-            "refund instead",
-            "refund",
-            "allowance",
-            "provide meals",
-            "if my flight is delayed",
-            "when my flight is delayed",
-            "when delayed",
-            "am i eligible",
-            "how much baggage",
-            "baggage can i carry",
-            "carry on",
-            "luggage weight",
+            "not arrived",
+            "has not arrived",
+            "hasn't arrived",
+            "did not arrive",
+            "didn't arrive",
+            "missing",
+            "lost",
+            "damaged",
+            "what should i do",
+            "claim",
+            "pir",
+            "where is",
+            "track",
         )
-    ) or (
-        any(w in msg for w in ("benefit", "benefits", "entitle", "compensation"))
-        and not any(w in msg for w in ("earliest alternative", "rebook", "switch me"))
+    )
+    is_baggage_guidance_policy = has_bag_word and any(
+        w in msg
+        for w in (
+            "not arrived",
+            "has not arrived",
+            "hasn't arrived",
+            "did not arrive",
+            "didn't arrive",
+            "missing",
+            "lost",
+            "damaged",
+            "what should i do",
+            "claim",
+            "pir",
+        )
+    )
+
+    is_hypothetical = any(
+        w in msg
+        for w in (
+            "what if",
+            "if my flight",
+            "if it gets",
+            "if it is",
+            "if flight",
+            "if the airline",
+            "in case my flight",
+            "in case of",
+            "suppose",
+        )
+    )
+
+    is_policy_question = (
+        is_baggage_guidance_policy
+        or any(
+            w in msg
+            for w in (
+                "policy",
+                "policies",
+                "rules",
+                "dgca",
+                "compare",
+                "instead of rebooking",
+                "refund instead",
+                "refund",
+                "allowance",
+                "provide meals",
+                "if my flight",
+                "if flight",
+                "if the airline",
+                "if it gets",
+                "if it is",
+                "in case my flight",
+                "what if",
+                "when my flight is delayed",
+                "when my flight is cancelled",
+                "when delayed",
+                "when cancelled",
+                "am i eligible",
+                "how much baggage",
+                "baggage can i carry",
+                "carry on",
+                "luggage weight",
+                "rights",
+            )
+        )
+        or (
+            any(w in msg for w in ("benefit", "benefits", "entitle", "compensation", "perks", "facilities"))
+            and (is_hypothetical or not any(w in msg for w in ("earliest alternative", "rebook", "switch me")))
+        )
     )
 
     is_voucher_assist = any(
@@ -262,18 +381,18 @@ def _classify_intents(
             "assistance",
             "benefit",
             "benefits",
+            "perks",
+            "facilities",
             "eligible",
             "entitle",
             "compensation",
         )
     )
 
-    is_baggage_policy = is_policy_question or any(
-        w in msg for w in ("carry", "allowance", "weight", "kg", "limit", "fee", "policy", "rules")
+    is_baggage_policy = has_bag_word and any(
+        w in msg for w in ("carry", "allowance", "weight", "kg", "limit", "fee", "policy", "rules", "how much")
     )
-    is_baggage_tracking = any(
-        w in msg for w in ("bag", "baggage", "luggage", "suitcase", "baggage tag")
-    ) and not is_baggage_policy
+    is_baggage_tracking = is_baggage_incident or (has_bag_word and not is_baggage_policy and not is_policy_question)
 
     is_connection_risk = any(
         w in msg for w in ("connecting", "connection", "layover", "onward", "miss my", "missed my")
@@ -314,7 +433,7 @@ def _classify_intents(
         )
     )
 
-    # Status questions ("Is my flight delayed?", "Has my flight been cancelled?", "Is AI204 on time?")
+    # Status questions ("Is my flight delayed?", "What is the current status of AI509?", "Is AI204 on time?")
     # must NOT be mistaken for disruption recovery!
     is_explicit_status_question = any(
         p in msg
@@ -325,6 +444,7 @@ def _classify_intents(
             "has my flight been delayed",
             "has my flight been cancelled",
             "flight status",
+            "current status",
             "status of my flight",
             "is it delayed",
             "is it cancelled",
@@ -338,7 +458,12 @@ def _classify_intents(
             "boarding time",
             "on time",
         )
-    ) or bool(re.search(r"\bis\s+[a-z0-9]{2}\d{3,4}\s+(delayed|cancelled|on time)\b", msg))
+    ) or bool(
+        re.search(
+            r"\bis\s+(?:my\s+(?:flight\s+)?)?[a-z0-9]{2}\d{3,4}\s+(delayed|cancelled|on time)\b|\bstatus\s+of\s+(?:flight\s+)?[a-z0-9]{2}\d{3,4}\b",
+            msg,
+        )
+    )
 
     is_cancelled_recovery = (
         ("cancelled" in msg or "canceled" in msg)
@@ -351,10 +476,19 @@ def _classify_intents(
         )
     )
 
+    # Pure assistance questions like "My flight is delayed. Can I get a hotel?" check policy + vouchers,
+    # without running wasteful alternative flight / OAG lookups unless recovery/alternatives were requested.
+    is_pure_assistance_on_delay = is_voucher_assist and not (
+        is_rebook_request
+        or is_alt_search
+        or any(w in msg for w in ("what can i do", "help me", "recover", "options", "stranded"))
+    )
+
     is_delay_recovery = (
         ("delay" in msg or "delayed" in msg or "disrupt" in msg)
         and not is_policy_question
         and not is_explicit_status_question
+        and not is_pure_assistance_on_delay
         and (
             is_rebook_request
             or is_alt_search
@@ -423,16 +557,36 @@ def _classify_intents(
     return primary, deduped
 
 
+def _has_hypothetical_framing(raw_message: str) -> bool:
+    msg = (raw_message or "").lower()
+    return any(
+        w in msg
+        for w in (
+            "what if",
+            "if my flight",
+            "if it gets",
+            "if it is",
+            "if flight",
+            "if the airline",
+            "in case my flight",
+            "in case of",
+            "suppose",
+        )
+    )
+
+
 def detect_intent_node(
     state: RecoveryAgentState, toolbox: AgentBackendToolbox | None = None
 ) -> dict[str, Any]:
     t0 = _emit_node_start(toolbox, "intent_detection") if toolbox else time.perf_counter()
+    raw_msg = state.get("user_message") or ""
     primary_intent, intents = _classify_intents(
-        raw_message=state.get("user_message") or "",
+        raw_message=raw_msg,
         approval_decision=state.get("approval_decision"),
         has_pending_action=bool(state.get("pending_action")),
         prior_flight_status=state.get("prior_flight_status"),
     )
+    is_hyp = _has_hypothetical_framing(raw_msg)
 
     if toolbox:
         toolbox.emit("intent_detected", {"intent": primary_intent, "intents": intents})
@@ -441,6 +595,7 @@ def detect_intent_node(
     return {
         "intent": primary_intent,
         "intents": intents,
+        "is_hypothetical": is_hyp,
         "workflow_nodes": _record_node(state, "intent_detection"),
     }
 
@@ -588,12 +743,21 @@ def _fetch_flight_and_airport(
         return f_fut.result(), a_fut.result()
 
 
+def _extract_mentioned_flight_number(raw_message: str) -> str | None:
+    match = re.search(r"\b([a-z0-9]{2}\d{3,4})\b", (raw_message or "").lower())
+    return match.group(1).upper() if match else None
+
+
 def status_and_booking_node(
     state: RecoveryAgentState, toolbox: AgentBackendToolbox
 ) -> dict[str, Any]:
     """Selective execution for FLIGHT_STATUS_QUERY and PASSENGER_BOOKING_QUERY (no OAG/recovery/RAG)."""
     t0 = _emit_node_start(toolbox, "status_and_booking")
-    if not state.get("has_active_booking"):
+    booking = state.get("passenger_context")
+    intents = set(state.get("intents") or [])
+    requested_fn = _extract_mentioned_flight_number(state.get("user_message") or "")
+
+    if not state.get("has_active_booking") and not requested_fn:
         _emit_node_done(toolbox, "status_and_booking", t0, detail="No active booking")
         return {
             "flight_status": None,
@@ -602,14 +766,27 @@ def status_and_booking_node(
             "workflow_nodes": _record_node(state, "status_and_booking"),
         }
 
-    booking = state["passenger_context"]
-    assert booking is not None
-    intents = set(state.get("intents") or [])
-    fn = booking["active_flight"]["flight_number"]
-    origin_code = booking["active_flight"]["origin_code"]
-    include_airport = "FLIGHT_STATUS_QUERY" in intents
+    fn = requested_fn or (booking["active_flight"]["flight_number"] if booking else None)
+    origin_code = booking["active_flight"]["origin_code"] if booking else ""
+    include_airport = "FLIGHT_STATUS_QUERY" in intents and bool(origin_code)
 
-    flight, origin_info = _fetch_flight_and_airport(toolbox, fn, origin_code, include_airport)
+    try:
+        assert fn is not None
+        flight, origin_info = _fetch_flight_and_airport(toolbox, fn, origin_code, include_airport)
+    except ValueError:
+        if booking:
+            fn = booking["active_flight"]["flight_number"]
+            flight, origin_info = _fetch_flight_and_airport(toolbox, fn, origin_code, include_airport)
+        else:
+            _emit_node_done(toolbox, "status_and_booking", t0, status="warning", detail=f"Flight {fn} not found")
+            return {
+                "flight_status": None,
+                "disruption_assessment": None,
+                "airport_info": None,
+                "partial_warnings": [*state.get("partial_warnings", []), f"Flight {fn} not found in live flight DB."],
+                "workflow_nodes": _record_node(state, "status_and_booking"),
+            }
+
     assessment = _assess_disruption(flight)
     toolbox.emit("flight_result", {"flight_status": flight, "airport_info": origin_info})
 
@@ -644,72 +821,135 @@ def status_and_booking_node(
 def baggage_only_node(
     state: RecoveryAgentState, toolbox: AgentBackendToolbox
 ) -> dict[str, Any]:
-    """Selective execution for BAGGAGE_STATUS_QUERY (MongoDB baggage only + booking's flight info)."""
+    """Selective execution for BAGGAGE_STATUS_QUERY (+ optional parallel policy guidance, no OAG)."""
     t0 = _emit_node_start(toolbox, "baggage_only")
-    if not state.get("has_active_booking"):
+    booking = state.get("passenger_context")
+    has_booking = bool(state.get("has_active_booking") and booking)
+    intents = set(state.get("intents") or [])
+    needs_policy = "AIRLINE_POLICY_QUERY" in intents
+    query = state.get("user_message") or ""
+    booked_code = booking.get("airline_code") if booking else None
+
+    if not has_booking and not needs_policy:
         _emit_node_done(toolbox, "baggage_only", t0, detail="No booking")
         return {
             "baggage_status": None,
             "workflow_nodes": _record_node(state, "baggage_only"),
         }
 
-    booking = state["passenger_context"]
-    assert booking is not None
-    bag_tag = booking["baggage_tag"]
     warnings = list(state.get("partial_warnings", []))
+    traces = list(state.get("tool_traces", []))
 
-    t_bag = _emit_tool_start(toolbox, "get_baggage_status")
-    try:
-        baggage = toolbox.get_baggage_status(bag_tag)
-        bag_ok = True
+    def _fetch_baggage() -> tuple[dict[str, Any] | None, bool]:
+        if not has_booking or booking is None:
+            return None, False
+        bag_tag = booking["baggage_tag"]
+        t_bag = _emit_tool_start(toolbox, "get_baggage_status")
+        try:
+            with toolbox.scoped_thread_session() as tb:
+                res = tb.get_baggage_status(bag_tag)
+            _emit_tool_done(
+                toolbox,
+                "get_baggage_status",
+                t_bag,
+                detail=f"{res['current_stage']} at {res['current_location']}",
+            )
+            return res, True
+        except BaggageStoreUnavailableError as exc:
+            logger.warning("Baggage store unavailable for tag %s: %s", bag_tag, exc)
+            _emit_tool_done(
+                toolbox,
+                "get_baggage_status",
+                t_bag,
+                status="warning",
+                detail="Baggage tracking is temporarily unavailable",
+            )
+            return {
+                "baggage_tag": bag_tag,
+                "current_stage": "UNAVAILABLE",
+                "current_location": "Baggage tracking is temporarily unavailable",
+                "transfer_status": "UNKNOWN",
+                "warning": "Baggage tracking is temporarily unavailable.",
+            }, False
+
+    def _fetch_baggage_policy() -> dict[str, Any] | None:
+        if not needs_policy:
+            return None
+        t_pol = _emit_tool_start(toolbox, "search_airline_policies")
+        with toolbox.scoped_thread_session() as tb:
+            res = tb.search_airline_policies(
+                query=query,
+                booked_airline_code=booked_code,
+                intent="AIRLINE_POLICY_QUERY",
+            )
         _emit_tool_done(
             toolbox,
-            "get_baggage_status",
-            t_bag,
-            detail=f"{baggage['current_stage']} at {baggage['current_location']}",
+            "search_airline_policies",
+            t_pol,
+            detail=f"{len(res.get('airline_chunks', []))} airline + {len(res.get('regulatory_chunks', []))} regulatory excerpts",
         )
-    except BaggageStoreUnavailableError as exc:
-        logger.warning("Baggage store unavailable for tag %s: %s", bag_tag, exc)
-        bag_ok = False
-        _emit_tool_done(
-            toolbox,
-            "get_baggage_status",
-            t_bag,
-            status="warning",
-            detail="Baggage tracking is temporarily unavailable",
-        )
-        baggage = {
-            "baggage_tag": bag_tag,
-            "current_stage": "UNAVAILABLE",
-            "current_location": "Baggage tracking is temporarily unavailable",
-            "transfer_status": "UNKNOWN",
-            "warning": "Baggage tracking is temporarily unavailable.",
-        }
+        return res
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        bag_fut = pool.submit(_fetch_baggage)
+        pol_fut = pool.submit(_fetch_baggage_policy)
+        baggage, bag_ok = bag_fut.result()
+        rag_res = pol_fut.result()
+
+    if baggage and not bag_ok:
         warnings.append("Baggage tracking is temporarily unavailable.")
+    if booking and baggage is not None:
+        traces.append(
+            _make_trace(
+                "get_baggage_status",
+                {"baggage_tag": booking["baggage_tag"]},
+                f"Stage={baggage['current_stage']}" if bag_ok else "Baggage tracking temporarily unavailable",
+                ok=bag_ok,
+            )
+        )
 
-    traces = [
-        *state.get("tool_traces", []),
-        _make_trace(
-            "get_baggage_status",
-            {"baggage_tag": bag_tag},
-            f"Stage={baggage['current_stage']}" if bag_ok else "Baggage tracking temporarily unavailable",
-            ok=bag_ok,
-        ),
-    ]
-    _emit_node_done(
-        toolbox,
-        "baggage_only",
-        t0,
-        status="completed" if bag_ok else "warning",
-    )
-    return {
-        "flight_status": booking.get("active_flight"),
+    out: dict[str, Any] = {
+        "flight_status": booking.get("active_flight") if booking else None,
         "baggage_status": baggage,
         "partial_warnings": warnings,
         "knowledge_scope": "BOOKING_OPERATIONS",
         "tool_traces": traces,
         "workflow_nodes": [*_record_node(state, "baggage_only")],
     }
+    if rag_res is not None:
+        sources = rag_res.get("policy_sources", [])
+        out.update(
+            {
+                "policy_chunks": rag_res.get("airline_chunks", []),
+                "regulatory_chunks": rag_res.get("regulatory_chunks", []),
+                "policy_sources": sources,
+                "policy_verified": bool(rag_res.get("policy_verified")),
+                "knowledge_scope": rag_res.get("knowledge_scope", "AIRLINE_POLICY"),
+            }
+        )
+        traces.append(
+            _make_trace(
+                "search_airline_policies",
+                {"booked_airline": booked_code or "NONE", "scope": out["knowledge_scope"]},
+                f"airline_chunks={len(out['policy_chunks'])}, regulatory_chunks={len(out['regulatory_chunks'])}, verified={out['policy_verified']}",
+            )
+        )
+        toolbox.emit(
+            "policy_result",
+            {
+                "knowledge_scope": out["knowledge_scope"],
+                "policy_verified": out["policy_verified"],
+                "policy_sources": sources,
+            },
+        )
+
+    _emit_node_done(
+        toolbox,
+        "baggage_only",
+        t0,
+        status="completed" if (bag_ok or rag_res is not None) else "warning",
+    )
+    return out
 
 
 def policy_and_context_parallel_node(
@@ -751,14 +991,25 @@ def policy_and_context_parallel_node(
         return res
 
     def _get_flight() -> dict[str, Any] | None:
-        if not booking:
+        requested_fn = _extract_mentioned_flight_number(query)
+        fn = requested_fn or (booking["active_flight"]["flight_number"] if booking else None)
+        if not fn:
             return None
-        fn = booking["active_flight"]["flight_number"]
         t = _emit_tool_start(toolbox, "get_flight_status")
-        with toolbox.scoped_thread_session() as tb:
-            res = tb.get_flight_status(fn)
-        _emit_tool_done(toolbox, "get_flight_status", t, detail=f"{fn} {res['status']}")
-        return res
+        try:
+            with toolbox.scoped_thread_session() as tb:
+                res = tb.get_flight_status(fn)
+            _emit_tool_done(toolbox, "get_flight_status", t, detail=f"{fn} {res['status']}")
+            return res
+        except ValueError:
+            if booking:
+                fallback_fn = booking["active_flight"]["flight_number"]
+                with toolbox.scoped_thread_session() as tb:
+                    res = tb.get_flight_status(fallback_fn)
+                _emit_tool_done(toolbox, "get_flight_status", t, detail=f"{fallback_fn} {res['status']}")
+                return res
+            _emit_tool_done(toolbox, "get_flight_status", t, status="warning", detail=f"Flight {fn} not found")
+            return None
 
     def _get_vouchers() -> dict[str, Any] | None:
         if not booking or not check_vouchers:
@@ -1333,9 +1584,9 @@ def _build_structured_recovery(
     has_recovery = bool(intents & RECOVERY_INTENTS) or (
         "CONNECTION_RISK_QUERY" in intents and bool(alts)
     )
-    is_baggage_only = intents == {"BAGGAGE_STATUS_QUERY"}
+    is_baggage_only = "BAGGAGE_STATUS_QUERY" in intents and not has_recovery
     is_policy = bool(intents & {"AIRLINE_POLICY_QUERY", "VOUCHER_AND_ASSISTANCE_QUERY"}) and not has_recovery
-    is_status = ("FLIGHT_STATUS_QUERY" in intents or "PASSENGER_BOOKING_QUERY" in intents) and not has_recovery and not is_policy
+    is_status = ("FLIGHT_STATUS_QUERY" in intents or "PASSENGER_BOOKING_QUERY" in intents) and not has_recovery and not is_policy and not is_baggage_only
 
     if has_recovery:
         display_mode = "recovery"
@@ -1455,7 +1706,7 @@ def _build_structured_recovery(
         "alternative_flights": alt_cards,
         "assistance_options": assist_cards,
         "baggage_summary": bag_card,
-        "policy_citations": sources if display_mode in {"policy", "recovery"} else [],
+        "policy_citations": sources if (display_mode in {"policy", "recovery"} or (display_mode == "baggage" and sources)) else [],
         "partial_warnings": warnings,
         "recommended_flight_number": rec_fn,
     }
@@ -1693,13 +1944,57 @@ def recommendation_and_approval_node(
 
     structured = _build_structured_recovery(state, pending_action)
 
+    flight_summary_ctx = (
+        {
+            "flight_number": flight["flight_number"],
+            "route": f"{flight['origin_code']}->{flight['destination_code']}",
+            "status": flight["status"],
+            "delay_minutes": flight["delay_minutes"],
+            "scheduled_departure": flight.get("scheduled_departure"),
+            "estimated_departure": flight.get("estimated_departure"),
+            "scheduled_arrival": flight.get("scheduled_arrival"),
+            "estimated_arrival": flight.get("estimated_arrival"),
+            "gate": flight.get("gate"),
+            "terminal": flight.get("terminal"),
+            "disruption_reason": flight.get("disruption_reason"),
+            "data_source": flight.get("data_source", "SYNTHETIC_DB"),
+        }
+        if flight and intent != "GENERAL_TRAVEL_QUESTION"
+        else None
+    )
+
+    is_hypothetical = bool(state.get("is_hypothetical"))
+    missing_items: list[str] = list(state.get("partial_warnings") or [])
+    if ("AIRLINE_POLICY_QUERY" in intents or "VOUCHER_AND_ASSISTANCE_QUERY" in intents) and not state.get("policy_verified"):
+        missing_items.append("Official airline policy documents did not return matching clauses for this query.")
+    if "BAGGAGE_STATUS_QUERY" in intents and (not bag or bag.get("current_stage") == "UNAVAILABLE"):
+        missing_items.append("Live baggage tracking scans are unavailable or no active baggage tag exists.")
+
+    evidence_boundaries = {
+        "query_mode": "HYPOTHETICAL_POLICY_CHECK" if is_hypothetical else "LIVE_OPERATIONS",
+        "authoritative_live_flight": (
+            f"{flight['flight_number']} is currently {flight['status']} ({flight.get('delay_minutes', 0)}m delay)"
+            if flight
+            else "No live flight record fetched"
+        ),
+        "policy_verification": (
+            f"VERIFIED_ACTIVE_POLICY ({len(state.get('policy_chunks') or [])} airline, {len(state.get('regulatory_chunks') or [])} regulatory chunks)"
+            if state.get("policy_verified")
+            else "UNVERIFIED_OR_NOT_FETCHED"
+        ),
+        "missing_or_unavailable": missing_items,
+    }
+
     grounded_context: dict[str, Any] = {
         "user_message": user_msg,
         "intents": sorted(intents),
         "knowledge_scope": knowledge_scope,
         "has_active_booking": bool(booking) and intent != "GENERAL_TRAVEL_QUESTION",
         "policy_verified": bool(state.get("policy_verified")),
+        "evidence_boundaries": evidence_boundaries,
         "partial_warnings": state.get("partial_warnings", []),
+        "conversation_history": state.get("conversation_history") or [],
+        "current_flight": flight_summary_ctx,
         "policy_chunks": [
             {
                 "airline_code": c["airline_code"],
@@ -1730,20 +2025,7 @@ def recommendation_and_approval_node(
                 "pnr": booking["pnr"],
                 "airline_code": booking["airline_code"],
                 "airline_name": booking["airline_name"],
-                "current_flight": {
-                    "flight_number": flight["flight_number"],
-                    "route": f"{flight['origin_code']}->{flight['destination_code']}",
-                    "status": flight["status"],
-                    "delay_minutes": flight["delay_minutes"],
-                    "scheduled_departure": flight.get("scheduled_departure"),
-                    "estimated_departure": flight.get("estimated_departure"),
-                    "scheduled_arrival": flight.get("scheduled_arrival"),
-                    "estimated_arrival": flight.get("estimated_arrival"),
-                    "gate": flight.get("gate"),
-                    "terminal": flight.get("terminal"),
-                    "disruption_reason": flight.get("disruption_reason"),
-                    "data_source": flight.get("data_source", "SYNTHETIC_DB"),
-                },
+                "current_flight": flight_summary_ctx,
                 "disruption_assessment": assessment,
                 "connection_risk": conn_risk,
                 "top_alternatives": (
@@ -1790,7 +2072,60 @@ def recommendation_and_approval_node(
     prompt_payload = {k: v for k, v in grounded_context.items() if k != "booking_raw"}
     compact_prompt = build_compact_prompt(user_msg, prompt_payload)
 
-    if llm is not None:
+    # Safe, strictly scoped response cache for context-independent & immediate repeat queries
+    resp_cache_key: str | None = None
+    resp_cache_ttl = 0
+    if llm is not None and not requires_confirmation and not (intents & {"REBOOKING_REQUEST", "CONFIRM_ACTION", "DECLINE_ACTION"}):
+        q_norm = " ".join(user_msg.strip().lower().split())
+        src_fp = "|".join(
+            f"{s.get('document_id')}:v{s.get('version')}"
+            for s in (state.get("policy_sources") or [])
+        )
+        if intent == "GENERAL_TRAVEL_QUESTION":
+            raw_k = f"gen:{cfg.provider}:{cfg.model}:{q_norm}"
+            resp_cache_ttl = 600
+        elif not booking:
+            raw_k = f"pubpol:{cfg.provider}:{cfg.model}:{knowledge_scope}:{src_fp}:{q_norm}"
+            resp_cache_ttl = 300
+        elif flight:
+            bag_stage = (bag or {}).get("current_stage", "")
+            raw_k = (
+                f"pax:{toolbox.user_id}:{booking['id']}:{flight['flight_number']}:"
+                f"{flight['status']}:{flight['delay_minutes']}:{bag_stage}:{src_fp}:"
+                f"{cfg.provider}:{cfg.model}:{q_norm}"
+            )
+            resp_cache_ttl = 20
+        else:
+            raw_k = ""
+        if raw_k:
+            resp_cache_key = f"agent:resp:{hashlib.sha256(raw_k.encode()).hexdigest()[:24]}"
+
+    cached_llm = cache_manager.get_json(resp_cache_key) if resp_cache_key else None
+    if isinstance(cached_llm, dict) and cached_llm.get("reply"):
+        reply = str(cached_llm["reply"])
+        llm_provider_manager.record_telemetry(cache_hit=True)
+        used_provider = str(cached_llm.get("provider") or cfg.provider)
+        used_model = str(cached_llm.get("model") or cfg.model)
+        cfg = type(cfg)(
+            provider=used_provider,
+            model=used_model,
+            api_key=cfg.api_key,
+            base_url=cfg.base_url,
+            timeout_seconds=cfg.timeout_seconds,
+            max_retries=cfg.max_retries,
+            temperature=cfg.temperature,
+            is_configured=cfg.is_configured,
+            configuration_issue=cfg.configuration_issue,
+        )
+        traces.append(
+            _make_trace(
+                "llm_generation",
+                {"provider": used_provider, "model": used_model, "cached": True},
+                f"Served cached response ({used_provider}/{used_model})",
+            )
+        )
+
+    if llm is not None and not reply:
         t_llm = _emit_tool_start(toolbox, "llm_generation")
         if state.get("stream_tokens"):
             try:
@@ -1954,13 +2289,24 @@ def recommendation_and_approval_node(
                     status="warning",
                     detail=fallback_reason,
                 )
-    else:
+    elif llm is None:
         mode = "demo_fallback"
 
     if not reply:
         reply = _build_deterministic_reply(grounded_context, intents, fallback_reason)
     else:
         reply = _strip_emojis(reply)
+        if mode == "llm" and not cached_llm:
+            llm_provider_manager.record_telemetry(
+                input_chars=len(SYSTEM_PROMPT) + len(compact_prompt),
+                output_chars=len(reply),
+            )
+        if mode == "llm" and resp_cache_key and resp_cache_ttl > 0 and not cached_llm:
+            cache_manager.set_json(
+                resp_cache_key,
+                {"reply": reply, "provider": cfg.provider, "model": cfg.model},
+                ttl_seconds=resp_cache_ttl,
+            )
 
     # Emit structured cards and approval controls strictly AFTER text generation finishes
     if structured and structured.get("display_mode") != "none":

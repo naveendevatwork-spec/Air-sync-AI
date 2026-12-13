@@ -286,14 +286,20 @@ export const api = {
     destination?: string;
     date?: string;
     airline_code?: string;
+    passengers?: number;
     include_oag?: boolean;
+    page?: number;
+    page_size?: number;
   }) => {
     const qs = new URLSearchParams();
     if (params.origin) qs.set('origin', params.origin);
     if (params.destination) qs.set('destination', params.destination);
     if (params.date) qs.set('date', params.date);
     if (params.airline_code) qs.set('airline_code', params.airline_code);
+    if (params.passengers) qs.set('passengers', String(params.passengers));
     if (params.include_oag !== undefined) qs.set('include_oag', String(params.include_oag));
+    if (params.page) qs.set('page', String(params.page));
+    if (params.page_size) qs.set('page_size', String(params.page_size));
     return request<SearchFlightsResponse>(`/flights/search?${qs.toString()}`);
   },
 
@@ -404,10 +410,21 @@ export const api = {
   // Operations Staff (strict airline-scoped on backend)
   opsOverview: () => request<OpsOverview>('/ops/overview'),
 
-  opsFlights: (params?: { status?: string; q?: string }) => {
+  opsFlights: (params?: {
+    origin?: string;
+    destination?: string;
+    date?: string;
+    status?: string;
+    q?: string;
+    include_oag?: boolean;
+  }) => {
     const qs = new URLSearchParams();
+    if (params?.origin) qs.set('origin', params.origin);
+    if (params?.destination) qs.set('destination', params.destination);
+    if (params?.date) qs.set('date', params.date);
     if (params?.status) qs.set('status', params.status);
     if (params?.q) qs.set('q', params.q);
+    if (params?.include_oag) qs.set('include_oag', 'true');
     const s = qs.toString();
     return request<Flight[]>(`/ops/flights${s ? `?${s}` : ''}`);
   },
@@ -418,6 +435,33 @@ export const api = {
       bookings: Array<Record<string, any>>;
       baggage: BaggageRecord[];
     }>(`/ops/flights/${encodeURIComponent(flightRef)}/details`),
+
+  opsExternalFlights: (params?: { origin?: string; destination?: string; departureDate?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.origin) qs.set('origin', params.origin);
+    if (params?.destination) qs.set('destination', params.destination);
+    if (params?.departureDate) qs.set('departure_date', params.departureDate);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const s = qs.toString();
+    return request<{
+      enabled: boolean;
+      source: string;
+      carrier_code?: string;
+      flights: Array<
+        Flight & {
+          already_synced?: boolean;
+          db_flight_id?: string | null;
+          db_status?: string | null;
+        }
+      >;
+    }>(`/ops/flights/external${s ? `?${s}` : ''}`);
+  },
+
+  opsSyncOagFlights: (limit = 10) =>
+    request<{ synced_count: number; flights: Flight[] }>(
+      `/ops/flights/sync-oag?limit=${limit}`,
+      { method: 'POST' }
+    ),
 
   opsUpdateFlight: (
     flightRef: string,
@@ -523,6 +567,9 @@ export const api = {
     baggage_tag: string;
     stage: string;
     location: string;
+    airport_code?: string;
+    terminal?: string;
+    timestamp?: string;
     flight_number?: string;
     transfer_flight_number?: string;
     notes?: string;
